@@ -1514,8 +1514,8 @@ async function buildHeaders(cfg, modelHeader) {
 // silently, so both are always sent.
 const PROCESS_SESSION_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
 // Gemini sometimes answers with a canned failure instead of an error status.
-// processSession did so in about 1 of 4 turns on 2026-11-26 (StreamGenerate:
-// none seen), with no structural marker, so match the text.
+// processSession did so in about 1 of 4 turns on 2026-11-26 (StreamGenerate
+// less often), with no structural marker, so match the text.
 const CANNED_FAILURE_RE = /^(?:Sorry, something went wrong|I seem to be encountering an error|I encountered an error|I'm having a hard time fulfilling)/i;
 let _guestSessionModel = { header: null, ts: 0 };
 
@@ -1685,6 +1685,10 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
   // Same message as StreamGenerate; the overrides match the web client.
   const inner = buildInner(prompt, modelId === GUEST_MODE ? mode : modelId, thinkingLevel, null, extra);
   inner[SLOT.META] = null;
+  // StreamGenerate's /app route pair; the web never sends it here, and Neon
+  // turns carrying it hung.
+  inner[SLOT.ROUTE_ID] = null;
+  inner[SLOT.VARIANT_MODE] = null;
   inner[SLOT.FLAGS_6] = [1];
   inner[SLOT.THINK_MODE] = [[0]];
   inner[SLOT.FLAGS_30] = null;

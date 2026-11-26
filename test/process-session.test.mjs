@@ -89,6 +89,22 @@ test('guest generation uses processSession with the page tokens and guest Auto m
   }
 });
 
+test('processSession drops the StreamGenerate route pair, as the web client does', async () => {
+  const originalFetch = globalThis.fetch;
+  const mock = upstream();
+  globalThis.fetch = mock.fetch;
+  api.__setConnect(null);
+  try {
+    const header = api.buildModelSelectHeader('e6fa609c3fa255c0', 3, 2, 12);
+    await api.generateResult(guestConfig(), 'hi', 3, 1, { 64: 'route-pair-id', 75: 3 }, null, header);
+    const request = Buffer.from(mock.calls.send[0].get('req0___data__'), 'base64').toString('latin1');
+    assert.match(request, /e6fa609c3fa255c0/);
+    assert.doesNotMatch(request, /route-pair-id/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('a failed processSession handshake falls back to StreamGenerate without a retry', async () => {
   const originalFetch = globalThis.fetch;
   const mock = upstream({ handshakeStatus: 503 });
