@@ -3629,14 +3629,11 @@ function sseResponse(producer, requestSignal) {
 
 // ─── 处理函数 ──────────────────────────────────────────────────────────────────
 
-// 上游返回为空时给客户端的可见提示(否则像 Cherry 这类客户端会“无返回”)。
-// 线上常见原因:部署在 Cloudflare/无服务器平台时,出口 IP 被 Google 区别对待
-// (本地能跑、线上空);其次是 GEMINI_BL 过期。用 `wrangler tail` 看上游状态。
-const EMPTY_UPSTREAM_MSG =
-  "⚠️ Upstream Gemini returned an empty response. " +
-  "If this Worker runs on Cloudflare/serverless, Google may be blocking the egress IP " +
-  "(works locally but empty in production); also verify GEMINI_BL is current. " +
-  "Run `wrangler tail` to see the upstream status.";
+// An empty upstream answer is an error (502 / SSE error event), never text in
+// the response body, so clients do not take it for a normal reply. Common
+// causes: Google treating the Cloudflare egress IP differently, or a stale
+// GEMINI_BL; `wrangler tail` shows the upstream status.
+const EMPTY_UPSTREAM_ERROR = "upstream Gemini returned an empty response";
 
 // POST /v1/chat/completions
 function base64Url(bytes) {
@@ -3923,18 +3920,18 @@ async function handleChat(req, cfg) {
           await chunk({ content: delta }, null);
         }
       } catch (e) {
-        errMsg = `⚠️ upstream error: ${e}`;
+        errMsg = `upstream error: ${e}`;
       } finally {
-        if (!got) {
-          const note = errMsg || EMPTY_UPSTREAM_MSG;
-          log(cfg, `chat stream produced no content -> ${note}`);
-          await chunk({ content: note }, null);
-        } else if (errMsg) {
-          log(cfg, `chat stream truncated: ${errMsg}`);
-          await chunk({ content: `\n\n${errMsg}` }, null);
+        if (!got || errMsg) {
+          // OpenAI clients raise on an SSE error event; failure text in the
+          // content would reach them as a normal answer.
+          const message = errMsg || EMPTY_UPSTREAM_ERROR;
+          log(cfg, `chat stream failed${got ? " after partial content" : ""}: ${message}`);
+          await write(`data: ${JSON.stringify({ error: { message, type: "upstream_error" } })}\n\n`);
+        } else {
+          await chunk({}, "stop");
+          await write("data: [DONE]\n\n");
         }
-        await chunk({}, "stop");
-        await write("data: [DONE]\n\n");
       }
     }, cfg.request_signal);
   }
@@ -3957,8 +3954,8 @@ async function handleChat(req, cfg) {
   const attachments = await completionImages(cfg, result.images);
   if (attachments.length) text += imageMarkdown(attachments);
   if (!text && !toolCalls && !attachments.length) {
-    log(cfg, "chat non-stream produced no content (empty upstream)");
-    text = EMPTY_UPSTREAM_MSG; // 可见提示,避免客户端“无返回”
+    log(cfg, `chat produced no content: ${EMPTY_UPSTREAM_ERROR}`);
+    return jsonResponse({ error: { message: EMPTY_UPSTREAM_ERROR, type: "upstream_error" } }, 502);
   }
   const msg = { role: "assistant", content: text || null };
   if (attachments.length) msg.images = attachments;
@@ -4071,6 +4068,10 @@ async function handleResponses(req, cfg) {
   } catch (e) {
     return jsonResponse({ error: { message: `upstream error: ${e}` } }, 502);
   }
+  if (!text) {
+    log(cfg, `responses produced no content: ${EMPTY_UPSTREAM_ERROR}`);
+    return jsonResponse({ error: { message: EMPTY_UPSTREAM_ERROR, type: "upstream_error" } }, 502);
+  }
 
   let toolCalls = null;
   if (tools && text && toolChoice !== "none") {
@@ -4133,6 +4134,7 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
   if (stream && !hasTools) {
     return sseResponse(async (write, signal) => {
       let fullTextLength = 0;
+      let failure = "";
       let route = routeMetadata(rm.modeId, "");
       try {
         for await (const delta of generateStream(cfg, prompt, rm.modeId, rm.thinkingLevel, rm.extra, fileRefs, (meta) => { route = routeMetadata(rm.modeId, meta.upstream_model, rm.label); }, rm.header, signal)) {
@@ -4140,7 +4142,15 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
           fullTextLength += delta.length;
           await write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: delta }], role: "model" }, index: 0 }], modelVersion: rm.name, upstreamModel: route.upstream_model, routeStatus: route.route_status })}\n\n`);
         }
-      } finally {
+      } catch (e) {
+        failure = `upstream error: ${e}`;
+      }
+      if (failure || !fullTextLength) {
+        // Google API error shape instead of a STOP that looks like success.
+        const message = failure || EMPTY_UPSTREAM_ERROR;
+        log(cfg, `Google API stream failed: ${message}`);
+        await write(`data: ${JSON.stringify({ error: { code: 502, message, status: "UNAVAILABLE" } })}\n\n`);
+      } else {
         await write(`data: ${JSON.stringify({
           candidates: [{ finishReason: "STOP", index: 0 }],
           usageMetadata: { promptTokenCount: tokenEst(prompt), candidatesTokenCount: Math.floor(fullTextLength / 4), totalTokenCount: tokenEst(prompt) + Math.floor(fullTextLength / 4) },
@@ -4160,7 +4170,10 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
   } catch (e) {
     return jsonResponse({ error: { message: `upstream error: ${e}` } }, 502);
   }
-  if (!text) log(cfg, "Warning: empty response from Gemini");
+  if (!text) {
+    log(cfg, `Google API produced no content: ${EMPTY_UPSTREAM_ERROR}`);
+    return jsonResponse({ error: { code: 502, message: EMPTY_UPSTREAM_ERROR, status: "UNAVAILABLE" } }, 502);
+  }
 
   const responseParts = [];
   if (hasTools && text) {
@@ -4172,7 +4185,7 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
       responseParts.push({ text });
     }
   } else {
-    responseParts.push({ text: text || "I apologize, but I was unable to generate a response. Please try again." });
+    responseParts.push({ text });
   }
 
   const responseObj = {
@@ -5728,7 +5741,7 @@ function dashboardResponse(cfg) {
         if (wantStream && res.body) {
           var reader = res.body.getReader();
           var dec = new TextDecoder();
-          var buf = "", finish = "", upstream = "";
+          var buf = "", finish = "", upstream = "", streamError = "";
           while (true) {
             var chunk = await reader.read();
             if (chunk.done) break;
@@ -5742,6 +5755,7 @@ function dashboardResponse(cfg) {
               if (!payload || payload === "[DONE]") return;
               try {
                 var j = JSON.parse(payload);
+                if (j.error) streamError = j.error.message || "upstream error";
                 if (j.upstream_model) upstream = j.upstream_model;
                 var c = j.choices && j.choices[0];
                 if (c && c.delta) {
@@ -5752,6 +5766,7 @@ function dashboardResponse(cfg) {
               } catch (_) {}
             });
           }
+          if (streamError) throw new Error(streamError);
           elapsed = ((performance.now() - t0) / 1000).toFixed(1);
           meta.textContent = elapsed + "s · 串流" +
             (upstream ? " · 上游 " + upstream : "") +

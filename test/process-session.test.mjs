@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import '../worker.js';
+import worker from '../worker.js';
 
 const api = globalThis.__GEMINI_WORKER_TEST__;
 const SESSION = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
@@ -137,6 +137,47 @@ test('a canned failure retries processSession once, then falls back to StreamGen
     assert.equal(chunks.join(''), 'Hello from StreamGenerate');
     assert.equal(twice.calls.stream, 2);
     assert.equal(twice.calls.streamGenerate, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('an empty upstream answer is an error in every API format, never response text', async () => {
+  const originalFetch = globalThis.fetch;
+  api.__setConnect(null);
+  globalThis.fetch = async (input) => {
+    const url = String(typeof input === 'string' ? input : input.url);
+    if (url.includes('StreamGenerate')) {
+      const inner = new Array(43).fill(null);
+      inner[1] = ['c_empty', 'r_empty'];
+      return new Response(`)]}'\n\n${JSON.stringify([['wrb.fr', null, JSON.stringify(inner)]])}\n`);
+    }
+    return new Response('{"cfb2h":"boq_gemini-web-uiserver_test"}');
+  };
+  const env = { UPSTREAM_SOCKET: 'false', LOG_REQUESTS: 'false', RETRY_ATTEMPTS: '1', PROCESS_SESSION: 'false' };
+  const post = (path, body) => worker.fetch(new Request(`https://worker.example${path}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), env);
+  const messages = [{ role: 'user', content: 'hi' }];
+  const contents = [{ role: 'user', parts: [{ text: 'hi' }] }];
+  try {
+    const chat = await post('/v1/chat/completions', { model: 'gemini-auto', messages });
+    assert.equal(chat.status, 502);
+    assert.match((await chat.json()).error.message, /empty response/);
+
+    const chatStream = await (await post('/v1/chat/completions', { model: 'gemini-auto', messages, stream: true })).text();
+    assert.match(chatStream, /^data: \{"error":\{"message":"upstream Gemini returned an empty response"/m);
+    assert.doesNotMatch(chatStream, /"content"|\[DONE\]/);
+
+    const google = await post('/v1beta/models/gemini-auto:generateContent', { contents });
+    assert.equal(google.status, 502);
+    assert.equal((await google.json()).error.status, 'UNAVAILABLE');
+
+    const googleStream = await (await post('/v1beta/models/gemini-auto:streamGenerateContent', { contents })).text();
+    assert.match(googleStream, /"error":\{"code":502/);
+    assert.doesNotMatch(googleStream, /STOP/);
+
+    for (const body of [chatStream, googleStream]) assert.doesNotMatch(body, /⚠️|unable to generate/);
   } finally {
     globalThis.fetch = originalFetch;
   }
