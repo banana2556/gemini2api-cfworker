@@ -1683,22 +1683,26 @@ async function fetchAppPage(cfg, headers, timeoutMs = 30000, maxRedirects = MAX_
   let cookieJar = normalizeCookieJar(cfg.cookie_jar, headers.Cookie || cfg.cookie);
   let redirectHost = "";
   let response = null;
+  // Status, host and path of each hop (no query strings) for diagnostics.
+  const hops = [];
 
   for (let i = 0; i < maxRedirects; i++) {
     const scopedCookie = cookieHeaderForUrl(cookieJar, logicalCookieUrl(cfg, url));
     if (scopedCookie) headers.Cookie = scopedCookie;
     else delete headers.Cookie;
     response = await httpFetch(url, { headers, timeoutMs, socket: cfg.upstream_socket, redirect: "manual", signal });
+    const hopUrl = new URL(url);
+    hops.push(`${response.status} ${hopUrl.host}${hopUrl.pathname}`);
     const rotated = getSetCookieValues(response.headers);
     setCookieValues.push(...rotated);
     if (rotated.length) cookieJar = mergeCookieJar(cookieJar, rotated, logicalCookieUrl(cfg, url)).cookie_jar;
     if (!REDIRECT_STATUSES.has(response.status)) {
-      return { response, html: await readLimitedText(response, MAX_BUFFERED_BYTES, 502, signal), setCookieValues, cookieJar, redirect_host: redirectHost };
+      return { response, html: await readLimitedText(response, MAX_BUFFERED_BYTES, 502, signal), setCookieValues, cookieJar, redirect_host: redirectHost, hops };
     }
 
     const location = response.headers.get("location");
     try { await response.body?.cancel(); } catch (_) {}
-    if (!location) return { response, html: "", setCookieValues, cookieJar, redirect_host: "missing_location" };
+    if (!location) return { response, html: "", setCookieValues, cookieJar, redirect_host: "missing_location", hops };
     const next = new URL(location, url);
     redirectHost = next.hostname.replace(/[^a-z0-9.-]/gi, "_");
     const abuseCookie = next.searchParams.get("google_abuse");
@@ -1708,7 +1712,7 @@ async function fetchAppPage(cfg, headers, timeoutMs = 30000, maxRedirects = MAX_
       next.searchParams.delete("google_abuse");
     }
     if (next.origin !== originUrl.origin && !isGoogleRedirectTarget(next)) {
-      return { response, html: "", setCookieValues, cookieJar, redirect_host: redirectHost };
+      return { response, html: "", setCookieValues, cookieJar, redirect_host: redirectHost, hops };
     }
     if (next.origin !== originUrl.origin) {
       delete headers.Authorization;
@@ -1720,7 +1724,7 @@ async function fetchAppPage(cfg, headers, timeoutMs = 30000, maxRedirects = MAX_
     url = next.href;
   }
 
-  return { response, html: "", setCookieValues, cookieJar, redirect_host: redirectHost || "too_many_redirects" };
+  return { response, html: "", setCookieValues, cookieJar, redirect_host: redirectHost || "too_many_redirects", hops };
 }
 
 // ─── 多模态:图片上传(Scotty 续传)───────────────────────────────────────────
@@ -4248,7 +4252,7 @@ async function handleCookieRefresh(cfg, env, verifyPage = true) {
   }
   let response = page.response;
   let tokens = extractPageTokens(page.html);
-  const logPage = (candidateCfg, candidatePage, candidateTokens) => log(cfg, `Cookie page account=${candidateCfg.auth_user ?? "default"} status=${candidatePage.response.status} redirect=${candidatePage.redirect_host || "none"} bytes=${candidatePage.html.length} tokens=${Object.keys(candidateTokens).join(",")} authenticated=${hasAuthenticatedPageMarkers(candidateTokens, candidatePage.html)} signin=${/accounts\.google\.com\/ServiceLogin|gemini\.google\.com\/signin|aria-label=["']Sign in/i.test(candidatePage.html)}`);
+  const logPage = (candidateCfg, candidatePage, candidateTokens) => log(cfg, `Cookie page account=${candidateCfg.auth_user ?? "default"} status=${candidatePage.response.status} redirect=${candidatePage.redirect_host || "none"} bytes=${candidatePage.html.length} tokens=${Object.keys(candidateTokens).join(",")} authenticated=${hasAuthenticatedPageMarkers(candidateTokens, candidatePage.html)} signin=${/accounts\.google\.com\/ServiceLogin|gemini\.google\.com\/signin|aria-label=["']Sign in/i.test(candidatePage.html)} title=${JSON.stringify(((/<title[^>]*>([^<]{0,80})/i.exec(candidatePage.html) || [])[1] || ""))} hops=${(candidatePage.hops || []).join(" > ")}`);
   logPage(pageCfg, page, tokens);
 
   // Browser navigations use Cookie authentication, without an RPC SAPISIDHASH.
@@ -4325,17 +4329,21 @@ async function handleCookieRefresh(cfg, env, verifyPage = true) {
     if (rpcVerification.valid) tokens.at = activeCfg.xsrf_token;
   }
 
-  if (!response.ok || !tokens.at || rpcVerification?.valid !== true || pageShowsSignIn(page.html)) {
+  // /app -> accounts.google.com/ServiceLogin -> v3/signin means Google treats
+  // the Cookie as signed out; the sign-in markup there is not Gemini's.
+  const signIn = pageShowsSignIn(page.html)
+    || /^\d+ accounts\.google\.com\/(?:ServiceLogin|v\d+\/signin|signin)/.test(page.hops?.at(-1) || "");
+  if (!response.ok || !tokens.at || rpcVerification?.valid !== true || signIn) {
     const redirectSuffix = page.redirect_host ? `_to_${page.redirect_host}` : "";
-    const reason = !response.ok
-      ? `app_${response.status}${redirectSuffix}`
-      : pageShowsSignIn(page.html)
-        ? "sign_in_page"
+    const reason = signIn
+      ? "sign_in_page"
+      : !response.ok
+        ? `app_${response.status}${redirectSuffix}`
         : !tokens.at
         ? "missing_page_token"
         : (rpcVerification?.error || "get_user_status_unverified");
     const hardFailure = rpcVerification?.valid === false
-      || pageShowsSignIn(page.html)
+      || signIn
       || ([401, 403].includes(response.status) && rotation.result?.status === 401);
     return await persistPageIssue(reason, hardFailure);
   }

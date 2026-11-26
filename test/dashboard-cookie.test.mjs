@@ -853,6 +853,39 @@ test("authenticated Cookie refresh persists rotations without exposing values an
   }
 });
 
+test("manual Cookie refresh reports a ServiceLogin redirect as reauth instead of retrying", async () => {
+  // Production 2026-11-26: /app > 302 ServiceLogin > 200 v3/signin/identifier.
+  const store = memoryCookieStore();
+  const env = { API_KEYS: "api-test-key", COOKIE_STORE: store, UPSTREAM_SOCKET: "false", LOG_REQUESTS: "false" };
+  const adminHeaders = { Authorization: "Bearer api-test-key" };
+  await worker.fetch(new Request("https://worker.example/admin/cookie", {
+    method: "PUT",
+    headers: { ...adminHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ auth: "__Secure-1PSID=signed-out; __Secure-1PSIDTS=old-ts" }),
+  }), env);
+  const originalFetch = globalThis.fetch;
+  internals.__setConnect(null);
+  const redirect = (location) => new Response("", { status: 302, headers: { Location: location } });
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(typeof input === "string" ? input : input.url));
+    if (url.pathname === "/RotateCookies") {
+      return new Response(`)]}'\n[["identity.hfcr",600]]`, { headers: { "Set-Cookie": "__Secure-1PSIDTS=new-ts; Path=/; Secure; HttpOnly" } });
+    }
+    if (url.hostname === "gemini.google.com") return redirect("https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app");
+    if (url.pathname === "/ServiceLogin") return redirect("https://accounts.google.com/v3/signin/identifier?continue=https://gemini.google.com/app");
+    return new Response("<html><head><title>Sign in - Google Accounts</title></head><body></body></html>", { headers: { "Content-Type": "text/html" } });
+  };
+  try {
+    const refreshed = await worker.fetch(new Request("https://worker.example/admin/cookie/refresh", { method: "POST", headers: adminHeaders }), env);
+    assert.equal((await refreshed.json()).status, "reauth_required");
+    assert.equal(store.peek().refresh_status, "reauth_required");
+    assert.equal(store.peek().refresh_error, "sign_in_page");
+    assert.match(store.peek().cookie, /__Secure-1PSID=signed-out/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("manual Cookie refresh validates the session when RotateCookies rejects a repeat request", async () => {
   const store = memoryCookieStore();
   const env = {
