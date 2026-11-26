@@ -289,10 +289,42 @@ test("actual upstream model and fallback routing are extracted from StreamGenera
   const raw = JSON.stringify([["wrb.fr", "rpc", JSON.stringify(inner)]]);
 
   assert.equal(extractActualModel(raw), "3.5 Flash-Lite");
-  assert.equal(routeStatus(6, "3.5 Flash-Lite"), "matched");
-  assert.equal(routeStatus(3, "3.5 Flash-Lite"), "fallback");
-  assert.equal(routeStatus(3, "3.1 Pro"), "matched");
+  assert.equal(routeStatus(6, "3.5 Flash-Lite", "3.5 Flash-Lite"), "matched");
+  assert.equal(routeStatus(3, "3.5 Flash-Lite", "3.1 Pro"), "fallback");
+  assert.equal(routeStatus(3, "Gemini 3.1 Pro", "3.1 Pro"), "matched");
   assert.equal(routeStatus(4, "3.5 Flash-Lite"), "auto");
+});
+
+test("Gemini 4 element-named models are discovered and route-checked by label", () => {
+  // Row shape observed from otAQ7b on 2026-11-26 (build 20261125.05).
+  const row = (id, short, name, tagline, category) => {
+    const r = [];
+    Object.assign(r, { 0: id, 1: short, 2: name, 10: short, 11: tagline, 12: name, 17: category, 19: name });
+    return r;
+  };
+  const status = new Array(16).fill(null);
+  status[15] = [
+    row("8c46e95b1a07cecc", "Auto", "Adapts to your needs", "Auto", 6),
+    row("56fdd199312815e2", "4 Hydrogen", "4 Hydrogen", "Everyday help", 1),
+    row("e6fa609c3fa255c0", "Neon", "4 Neon", "Deeper analysis", 3),
+    row("95a4c0abcba24364", "Carbon", "4 Carbon", "Code & complex work", 8),
+  ];
+  status[15][0][12] = "Adapts to your needs";
+  status[15][0][19] = "Auto";
+  const catalog = buildModelCatalog(status, "");
+  assert.deepEqual(Object.keys(catalog).filter((k) => !k.endsWith("-thinking")),
+    ["gemini-auto", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]);
+  assert.equal(defaultModelName(catalog), "gemini-4-hydrogen");
+  assert.equal(catalog["gemini-4-neon"].desc, "4 Neon · Deeper analysis");
+  assert.equal(catalog["gemini-auto"].desc, "Auto · Adapts to your needs");
+
+  const inner = new Array(43).fill(null);
+  inner[42] = "4 Hydrogen";
+  assert.equal(extractActualModel(JSON.stringify([["wrb.fr", "rpc", JSON.stringify(inner)]])), "4 Hydrogen");
+  const label = (name) => resolveModel(name, "", catalog).label;
+  assert.equal(routeStatus(1, "4 Hydrogen", label("gemini-4-hydrogen-thinking")), "matched");
+  assert.equal(routeStatus(3, "4 Hydrogen", label("gemini-4-neon")), "fallback");
+  assert.equal(routeStatus(6, "4 Hydrogen", label("gemini-auto")), "auto");
 });
 
 const tools = [

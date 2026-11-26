@@ -78,7 +78,7 @@ const MODEL_STATUS_RPC = "otAQ7b";
 const ACTIVITY_RPC = "ESY5D";
 const ACTIVITY_PAYLOAD = '[[["bard_activity_enabled"]]]';
 const MODEL_CATALOG_TTL_SEC = 10 * 60;
-const MODEL_CATALOG_CACHE_VERSION = "4";
+const MODEL_CATALOG_CACHE_VERSION = "5";
 const IMAGE_API_MODEL = "gemini-nano-banana-pro";
 const IMAGE_TOOL_MODE = 14;
 // Gemini Web LQaXg module, observed 2026-10-15: gvd maps companion option
@@ -230,7 +230,9 @@ function buildModelCatalog(statusPayload, appHtml) {
     // A model's selection header is sufficient when /app has no route pair,
     // as in Gemini-API. New names and protocol numbers need no allowlist.
     const submodel = extractRouteVariant(appHtml, primaryId, Array.isArray(row[6]) ? row[6] : [], routeGroups);
-    const description = String(row[12] || row[2] || displayName).trim();
+    // Gemini 4 rows repeat the name in 2/12 and keep the tagline in 11.
+    const description = [row[12], row[2], row[11]].map((v) => String(v || "").trim())
+      .find((v) => v && v !== displayName) || displayName;
     models[id] = {
       mode: category,
       thinking_level: 1,
@@ -238,6 +240,7 @@ function buildModelCatalog(statusPayload, appHtml) {
       submodel,
       capacity,
       capacity_field,
+      label: displayName,
       desc: `${displayName} · ${description}`,
     };
     models[`${id}-thinking`] = {
@@ -247,6 +250,7 @@ function buildModelCatalog(statusPayload, appHtml) {
       submodel,
       capacity,
       capacity_field,
+      label: displayName,
       desc: `${displayName} · Extended thinking`,
     };
   }
@@ -314,6 +318,7 @@ function resolveModel(modelName, def, models) {
     name: modelName,
     modeId: cfg.mode,
     thinkingLevel: cfg.thinking_level,
+    label: cfg.label || "",
     extra: cfg.submodel ? { 64: cfg.submodel, 75: cfg.mode } : null,
     header: buildModelSelectHeader(cfg.model, cfg.mode, cfg.capacity, cfg.capacity_field),
   };
@@ -2262,7 +2267,8 @@ function cleanText(text) {
   return stripArtifacts(text).trim();
 }
 
-const ACTUAL_MODEL_RE = /^(?:Gemini\s+)?\d+(?:\.\d+)?\s+(?:Flash|Pro)\b[- A-Za-z0-9.()]{0,40}$/i;
+// "3.5 Flash-Lite", "3.1 Pro", "4 Hydrogen": version + any family name.
+const ACTUAL_MODEL_RE = /^(?:Gemini\s+)?\d+(?:\.\d+)?\s+[A-Z][A-Za-z]*\b[- A-Za-z0-9.()]{0,40}$/i;
 const MAX_GENERATED_IMAGES = 16;
 const IMAGE_LINK_TTL_MS = 60 * 60 * 1000;
 const GENERATED_IMAGE_RPC = "c8o8Fe";
@@ -2417,23 +2423,18 @@ async function* readGeminiFrames(response, stats = { rawLength: 0, snippet: "" }
   }
 }
 
-function routeStatus(modelId, actualModel) {
+// Compare against the catalog's display name; family names and protocol
+// numbers change between Gemini generations (6 was Flash-Lite, now Auto).
+function routeStatus(modelId, actualModel, expectedLabel = "") {
   if (!actualModel) return "unknown";
-  if (modelId === GUEST_MODE) return "auto";
-  const actual = /\bPro\b/i.test(actualModel)
-    ? "pro"
-    : /Flash[- ]Lite/i.test(actualModel)
-      ? "lite"
-      : /\bFlash\b/i.test(actualModel)
-        ? "flash"
-        : "unknown";
-  const expected = modelId === 3 ? "pro" : modelId === 6 ? "lite" : modelId === 1 ? "flash" : "unknown";
-  if (expected === "unknown") return "unknown";
-  return actual === "unknown" ? "unknown" : actual === expected ? "matched" : "fallback";
+  if (modelId === GUEST_MODE || /^auto$/i.test(expectedLabel)) return "auto";
+  if (!expectedLabel) return "unknown";
+  const norm = (name) => String(name).trim().toLowerCase().replace(/^gemini\s+/, "");
+  return norm(actualModel) === norm(expectedLabel) ? "matched" : "fallback";
 }
 
-function routeMetadata(modelId, actualModel) {
-  return { upstream_model: actualModel || null, route_status: routeStatus(modelId, actualModel) };
+function routeMetadata(modelId, actualModel, expectedLabel = "") {
+  return { upstream_model: actualModel || null, route_status: routeStatus(modelId, actualModel, expectedLabel) };
 }
 
 async function buildRequestBody(cfg, prompt, modelId, thinkingLevel, fileRefs, extra, signal) {
@@ -3551,7 +3552,7 @@ async function handleChat(req, cfg) {
       })}\n\n`);
       try {
         for await (const delta of generateStream(cfg, prompt, rm.modeId, rm.thinkingLevel, rm.extra, fileRefs,
-          (meta) => { route = meta; }, rm.header, signal, async (images) => {
+          (meta) => { route = routeMetadata(rm.modeId, meta.upstream_model, rm.label); }, rm.header, signal, async (images) => {
             const attachments = await completionImages(cfg, images);
             if (attachments.length) {
               got = true;
@@ -3615,7 +3616,7 @@ async function handleChat(req, cfg) {
       }
       await write(`data: ${JSON.stringify({
         id: cid, object: "chat.completion.chunk", created: nowSec(), model: rm.name,
-        ...routeMetadata(rm.modeId, result.actualModel),
+        ...routeMetadata(rm.modeId, result.actualModel, rm.label),
         choices: [{ index: 0, delta, finish_reason: finish }],
       })}\n\n`);
       await write("data: [DONE]\n\n");
@@ -3624,7 +3625,7 @@ async function handleChat(req, cfg) {
 
   return jsonResponse({
     id: cid, object: "chat.completion", created: nowSec(), model: rm.name,
-    ...routeMetadata(rm.modeId, result.actualModel),
+    ...routeMetadata(rm.modeId, result.actualModel, rm.label),
     choices: [{ index: 0, message: msg, finish_reason: finish }],
     usage: {
       prompt_tokens: tokenEst(prompt),
@@ -3734,7 +3735,7 @@ async function handleResponses(req, cfg) {
 
   if (req.stream) {
     return sseResponse(async (write, signal) => {
-      const route = routeMetadata(rm.modeId, result.actualModel);
+      const route = routeMetadata(rm.modeId, result.actualModel, rm.label);
       await write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: rid, object: "response", status: "in_progress", model: rm.name, ...route, output: [] } })}\n\n`);
       for (const item of output) {
         if (item.type === "function_call") {
@@ -3750,7 +3751,7 @@ async function handleResponses(req, cfg) {
     }, cfg.request_signal);
   }
 
-  return jsonResponse({ id: rid, object: "response", created_at: nowSec(), status: "completed", model: rm.name, ...routeMetadata(rm.modeId, result.actualModel), output, usage });
+  return jsonResponse({ id: rid, object: "response", created_at: nowSec(), status: "completed", model: rm.name, ...routeMetadata(rm.modeId, result.actualModel, rm.label), output, usage });
 }
 
 // POST /v1beta/models/{model}:generateContent | :streamGenerateContent
@@ -3774,7 +3775,7 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
       let fullTextLength = 0;
       let route = routeMetadata(rm.modeId, "");
       try {
-        for await (const delta of generateStream(cfg, prompt, rm.modeId, rm.thinkingLevel, rm.extra, fileRefs, (meta) => { route = meta; }, rm.header, signal)) {
+        for await (const delta of generateStream(cfg, prompt, rm.modeId, rm.thinkingLevel, rm.extra, fileRefs, (meta) => { route = routeMetadata(rm.modeId, meta.upstream_model, rm.label); }, rm.header, signal)) {
           if (!delta) continue;
           fullTextLength += delta.length;
           await write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: delta }], role: "model" }, index: 0 }], modelVersion: rm.name, upstreamModel: route.upstream_model, routeStatus: route.route_status })}\n\n`);
@@ -3819,7 +3820,7 @@ async function handleGoogleGenerate(req, cfg, path, stream) {
     usageMetadata: { promptTokenCount: tokenEst(prompt), candidatesTokenCount: tokenEst(text), totalTokenCount: tokenEst(prompt) + tokenEst(text) },
     modelVersion: rm.name,
     upstreamModel: result.actualModel || null,
-    routeStatus: routeStatus(rm.modeId, result.actualModel),
+    routeStatus: routeStatus(rm.modeId, result.actualModel, rm.label),
   };
 
   if (stream) {
@@ -3851,7 +3852,7 @@ async function probeModelRoute(cfg, name, detailed = false, models = null) {
   models = models || await getModelCatalog(cfg);
   const rm = resolveModel(name, cfg.default_model, models);
   const result = await generateResult(cfg, "Reply with one word: PONG", rm.modeId, rm.thinkingLevel, rm.extra, null, rm.header);
-  const metadata = routeMetadata(rm.modeId, result.actualModel);
+  const metadata = routeMetadata(rm.modeId, result.actualModel, rm.label);
   const route = {
     requested_model: name,
     ...metadata,

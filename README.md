@@ -325,17 +325,23 @@ the account's current `GetUserStatus` response, with a standard and Extended
 Thinking alias each. The catalog has no fixed model count or category allowlist;
 new names such as Argon appear when Google includes them for that account.
 The OpenAI model list also adds the `gemini-nano-banana-pro` adapter when the session has
-a Pro route. Common chat aliases include:
+a Pro route (protocol number `3`). Aliases are derived from Google's display
+name, e.g. on a Google AI Pro account as of November 2026:
 
-| Family | Standard | Extended Thinking |
-|---|---|---|
-| Flash-Lite | `gemini-{version}-flash-lite` | `gemini-{version}-flash-lite-thinking` |
-| Flash | `gemini-{version}-flash` | `gemini-{version}-flash-thinking` |
-| Pro | `gemini-{version}-pro` | `gemini-{version}-pro-thinking` |
+| Gemini Web picker | Protocol | Standard | Extended Thinking |
+|---|---|---|---|
+| Auto | `6` | `gemini-auto` | `gemini-auto-thinking` |
+| 4 Hydrogen | `1` | `gemini-4-hydrogen` | `gemini-4-hydrogen-thinking` |
+| 4 Neon | `3` | `gemini-4-neon` | `gemini-4-neon-thinking` |
+| 4 Carbon | `8` | `gemini-4-carbon` | `gemini-4-carbon-thinking` |
 
-- Standard aliases use Gemini Web thinking level `1`.
-- Extended Thinking aliases use level `2`.
-- Level `3` is the separate Deep Think feature and is not exposed here.
+Older accounts or catalogs produce `gemini-{version}-flash`, `-pro` and so on.
+Google may list a model the account cannot use (4 Carbon is locked on Pro);
+requests to it report `route_status: "fallback"`.
+
+- Standard aliases use Gemini Web thinking level `1` (picker: Low).
+- Extended Thinking aliases use level `2` (picker: High). The picker's
+  Medium level (`4`) is not exposed.
 - The signed-in catalog is cached for ten minutes and invalidated when the
   stored Cookie changes.
 - `GET /v1/models?refresh=1` forces a fresh catalog lookup.

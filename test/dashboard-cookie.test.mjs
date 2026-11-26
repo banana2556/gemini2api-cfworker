@@ -1644,7 +1644,8 @@ test("a newly discovered model generates using its returned ID and protocol numb
     assert.equal(response.status, 200);
     assert.equal(data.model, "gemini-argon");
     assert.match(data.choices[0].message.content, /Argon response/);
-    assert.equal(data.route_status, "unknown");
+    // generateRaw answers as "3.5 Flash-Lite", so the Argon request fell back.
+    assert.equal(data.route_status, "fallback");
     assert.equal(generations, 1);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1662,7 +1663,7 @@ test("shared model cache accepts variable model counts and restores build metada
   globalThis.caches = { default: {
     async match(request) {
       cacheCalls += 1;
-      assert.equal(new URL(request.url).searchParams.get("v"), "4");
+      assert.equal(new URL(request.url).searchParams.get("v"), "5");
       return Response.json({ models, expiresAt: Date.now() + 60000, build: {
         gemini_bl: build, gemini_bl_source: "upstream", gemini_bl_checked_at: checkedAt,
       } });
