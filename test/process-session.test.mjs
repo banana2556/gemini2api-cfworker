@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import '../worker.js';
+
+const api = globalThis.__GEMINI_WORKER_TEST__;
+const SESSION = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
+
+// Backchannel item as observed 2026-11-26: 2{1:seq 7{1{1:final 4{4:response}}}}.
+function sessionItem(seq, text, final) {
+  const response = [];
+  response[1] = ['c_session', 'r_session'];
+  response[4] = ['rc_session', [text]];
+  response[42] = '4 Hydrogen';
+  const turn = [final ? 1 : 0, null, null, [null, null, null, api.pbEncode(response)]];
+  return Buffer.from(api.pbEncode([null, [seq, null, null, null, null, null, [turn]]])).toString('base64');
+}
+
+function chunk(entries) {
+  const json = JSON.stringify(entries);
+  return `${json.length}\n${json}`;
+}
+
+function streamGenerateRaw(text) {
+  const inner = new Array(43).fill(null);
+  inner[4] = [['rc_stream', [text]]];
+  inner[42] = '4 Hydrogen';
+  return `)]}'\n\n${JSON.stringify([['wrb.fr', null, JSON.stringify(inner)]])}\n`;
+}
+
+function upstream({ handshakeStatus = 200 } = {}) {
+  const calls = { handshake: [], send: [], stream: 0, close: 0, streamGenerate: 0 };
+  const fetch = async (input, init = {}) => {
+    const url = String(typeof input === 'string' ? input : input.url);
+    if (url.startsWith(SESSION)) {
+      const body = String(init.body || '');
+      if (body === 'count=0') {
+        calls.handshake.push(decodeURIComponent(new URL(url).searchParams.get('$httpHeaders')));
+        return new Response('51\n[[0,["c","sid-1","",8,15,30000]]]\n', { status: handshakeStatus, headers: { 'X-HTTP-Session-Id': 'gs-1' } });
+      }
+      if (body.startsWith('count=2')) {
+        calls.send.push(new URLSearchParams(body));
+        return new Response('8\n[0,0,7]\n');
+      }
+      if (body.startsWith('count=1')) { calls.close += 1; return new Response('8\n[1,6,7]\n'); }
+      calls.stream += 1;
+      assert.match(url, /gsessionid=gs-1/);
+      assert.match(url, /SID=sid-1/);
+      return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, 'Hello', false)]]])
+        + chunk([[3, [sessionItem(2, 'Hello from session', true)]]]));
+    }
+    if (url.includes('StreamGenerate')) {
+      calls.streamGenerate += 1;
+      return new Response(streamGenerateRaw('Hello from StreamGenerate'));
+    }
+    if (url.includes('rpcids=otAQ7b')) {
+      const row = []; row[0] = 'cf41b0e0dd7d53e5'; row[11] = 'Auto'; row[17] = 6;
+      const payload = new Array(16).fill(null); payload[15] = [row];
+      return new Response(JSON.stringify([['wrb.fr', 'otAQ7b', JSON.stringify(payload)]]));
+    }
+    return new Response('<script>WIZ_global_data={"cfb2h":"boq_gemini-web-uiserver_test","d2zJAe":"AIza-test","PI9WOb":"server-token"}</script>');
+  };
+  return { calls, fetch };
+}
+
+const guestConfig = () => api.getConfig({ UPSTREAM_SOCKET: 'false', LOG_REQUESTS: 'false', RETRY_ATTEMPTS: '1' });
+
+test('guest generation uses processSession with the page tokens and guest Auto model', async () => {
+  const originalFetch = globalThis.fetch;
+  const mock = upstream();
+  globalThis.fetch = mock.fetch;
+  api.__setConnect(null);
+  try {
+    const result = await api.generateResult(guestConfig(), 'hi there', api.GUEST_MODE, 1, null, null, '');
+    assert.equal(result.text, 'Hello from session');
+    assert.equal(result.actualModel, '4 Hydrogen');
+    assert.equal(mock.calls.streamGenerate, 0);
+    assert.equal(mock.calls.close, 1);
+    const headers = mock.calls.handshake[0];
+    assert.match(headers, /X-Goog-Api-Key:AIza-test\r\n/);
+    assert.match(headers, /X-Server-Token:server-token\r\n/);
+    assert.doesNotMatch(headers, /Authorization/);
+    const modelHeader = Buffer.from(/x-goog-ext-525001261-bin:([^\r]+)/.exec(headers)[1], 'base64').toString('latin1');
+    assert.match(modelHeader, /cf41b0e0dd7d53e5/);
+    const message = Buffer.from(mock.calls.send[0].get('req1___data__'), 'base64').toString('utf8');
+    assert.match(message, /hi there/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a failed processSession handshake falls back to StreamGenerate without a retry', async () => {
+  const originalFetch = globalThis.fetch;
+  const mock = upstream({ handshakeStatus: 503 });
+  globalThis.fetch = mock.fetch;
+  api.__setConnect(null);
+  try {
+    const result = await api.generateResult(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, '');
+    assert.equal(result.text, 'Hello from StreamGenerate');
+    assert.equal(mock.calls.streamGenerate, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('processSession is skipped for uploads, the image tool and when disabled', () => {
+  const cfg = guestConfig();
+  assert.equal(api.processSessionEligible(cfg, null, null), true);
+  assert.equal(api.processSessionEligible(cfg, ['/contrib_service/x'], null), false);
+  assert.equal(api.processSessionEligible(cfg, null, { 49: 14 }), false);
+  assert.equal(api.processSessionEligible({ ...cfg, process_session: false }, null, null), false);
+});

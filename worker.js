@@ -22,6 +22,7 @@
  *   GEMINI_BL            Gemini 网页版构建号(会随时间变化)
  *   GEMINI_ORIGIN        上游源站;部署被 Google 429 限流时,指向干净 IP 的反向代理
  *   UPSTREAM_SOCKET      true/false;true=上游优先用裸 socket(绕开 fetch 的 429)
+ *   PROCESS_SESSION      true/false;true=文字生成先走 processSession,失败回退 StreamGenerate
  *   DEFAULT_MODEL        默认模型名
  *   RETRY_ATTEMPTS / RETRY_DELAY_SEC / REQUEST_TIMEOUT_SEC   整数
  *   LOG_REQUESTS         true/false
@@ -58,6 +59,7 @@ const CONFIG = {
   // 上游请求是否优先用裸 socket(cloudflare:sockets)绕开 fetch 的 429 限流。
   // true=优先 socket,不可用/失败再回退 fetch;false=只用 fetch。
   UPSTREAM_SOCKET: true,
+  PROCESS_SESSION: true,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
@@ -863,6 +865,7 @@ function getConfig(env) {
     gemini_bl_checked_at: null,
     gemini_origin: String(envOr(env, "GEMINI_ORIGIN", CONFIG.GEMINI_ORIGIN)).replace(/\/$/, ""),
     upstream_socket: parseBool(envOr(env, "UPSTREAM_SOCKET", CONFIG.UPSTREAM_SOCKET), true),
+    process_session: parseBool(envOr(env, "PROCESS_SESSION", CONFIG.PROCESS_SESSION), true),
     default_model: envOr(env, "DEFAULT_MODEL", CONFIG.DEFAULT_MODEL),
     retry_attempts: parseIntDefault(envOr(env, "RETRY_ATTEMPTS", CONFIG.RETRY_ATTEMPTS), 3),
     retry_delay_sec: parseIntDefault(envOr(env, "RETRY_DELAY_SEC", CONFIG.RETRY_DELAY_SEC), 2),
@@ -1278,6 +1281,16 @@ function randHex(n) {
 }
 
 /** SAPISIDHASH 鉴权头(对 "<ts> <sapisid> <origin>" 做 SHA-1)。 */
+// clients6 APIs get SAPISIDHASH plus the 1P/3P variants, as the web sends.
+async function makeSapisidHashes(cfg) {
+  const pairs = parseCookiePairs(cfg.cookie);
+  const parts = [];
+  for (const [label, value] of [["SAPISIDHASH", cfg.sapisid], ["SAPISID1PHASH", pairs.get("__Secure-1PAPISID")], ["SAPISID3PHASH", pairs.get("__Secure-3PAPISID")]]) {
+    if (value) parts.push((await makeSapisidHash(value)).replace(/^SAPISIDHASH/, label));
+  }
+  return parts.join(" ");
+}
+
 async function makeSapisidHash(sapisid) {
   const ts = nowSec();
   const data = new TextEncoder().encode(`${ts} ${sapisid} https://gemini.google.com`);
@@ -1367,6 +1380,14 @@ const SLOT = {
 };
 
 function buildPayload(prompt, modelId, thinkingLevel, fileRefs, extra, imageAspectRatio = "auto") {
+  const inner = buildInner(prompt, modelId, thinkingLevel, fileRefs, extra, imageAspectRatio);
+  const outer = [null, JSON.stringify(inner)];
+  return new URLSearchParams({ "f.req": JSON.stringify(outer) }).toString();
+}
+
+// The request message shared by StreamGenerate (as JSON) and processSession
+// (as protobuf, field = index + 1).
+function buildInner(prompt, modelId, thinkingLevel, fileRefs, extra, imageAspectRatio = "auto") {
   const inner = new Array(102).fill(null);
   if (fileRefs && fileRefs.length) {
     // 每个上传文件表示为 [[fileRef, 1], filename](格式来自 gemini_webapi,
@@ -1405,8 +1426,7 @@ function buildPayload(prompt, modelId, thinkingLevel, fileRefs, extra, imageAspe
     inner[SLOT.PROMPT][9] = settings;
     inner[55] = [[IMAGE_ASPECT_RATIOS[imageAspectRatio]]];
   }
-  const outer = [null, JSON.stringify(inner)];
-  return new URLSearchParams({ "f.req": JSON.stringify(outer) }).toString();
+  return inner;
 }
 
 function accountPrefix(cfg) {
@@ -1484,6 +1504,279 @@ async function buildHeaders(cfg, modelHeader) {
     headers["x-goog-ext-73010990-jspb"] = "[0]";
   }
   return headers;
+}
+
+// ─── processSession(WebChannel + protobuf)──────────────────────────────────
+// Gemini Web generates through geminiweb-pa processSession since build
+// 20261125 (observed 2026-11-26). Its request is the protobuf form of the
+// StreamGenerate f.req array (field = index + 1); StreamGenerate stays as the
+// fallback. Requests without the page's X-Server-Token or a model header hang
+// silently, so both are always sent.
+const PROCESS_SESSION_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
+let _guestSessionModel = { header: null, ts: 0 };
+
+// A packed repeated scalar (jspb [4,5,6,8]) rather than a nested message.
+class PbPacked { constructor(values) { this.values = values; } }
+
+function pbVarint(value, out) {
+  let v = BigInt.asUintN(64, BigInt(value));
+  do { let b = Number(v & 127n); v >>= 7n; if (v) b |= 128; out.push(b); } while (v);
+}
+
+// jspb array -> protobuf: element i is field i + 1; arrays are messages.
+function pbEncode(fields) {
+  const out = [];
+  fields.forEach((value, i) => {
+    if (value === null || value === undefined) return;
+    const field = i + 1;
+    if (typeof value === "number" || typeof value === "boolean") {
+      pbVarint(field << 3, out);
+      pbVarint(Number(value), out);
+      return;
+    }
+    let bytes;
+    if (typeof value === "string") bytes = new TextEncoder().encode(value);
+    else if (value instanceof Uint8Array) bytes = value;
+    else if (value instanceof PbPacked) { const packed = []; for (const v of value.values) pbVarint(v, packed); bytes = packed; }
+    else bytes = pbEncode(value);
+    pbVarint((field << 3) | 2, out);
+    pbVarint(bytes.length, out);
+    for (const b of bytes) out.push(b);
+  });
+  return Uint8Array.from(out);
+}
+
+// First value of each field: number (varint) or Uint8Array (length-delimited).
+function pbFirst(bytes, wanted) {
+  let i = 0;
+  const varint = () => {
+    let result = 0n, shift = 0n;
+    for (;;) {
+      if (i >= bytes.length) throw new Error("protobuf: truncated varint");
+      const b = bytes[i++];
+      result |= BigInt(b & 127) << shift;
+      shift += 7n;
+      if (!(b & 128)) return result;
+    }
+  };
+  while (i < bytes.length) {
+    const key = Number(varint());
+    const field = key >> 3, wire = key & 7;
+    let value;
+    if (wire === 0) value = Number(varint());
+    else if (wire === 2) {
+      const length = Number(varint());
+      if (i + length > bytes.length) throw new Error("protobuf: truncated field");
+      value = bytes.subarray(i, i + length);
+      i += length;
+    } else if (wire === 1 || wire === 5) { i += wire === 1 ? 8 : 4; continue; }
+    else throw new Error(`protobuf: unsupported wire type ${wire}`);
+    if (field === wanted) return value;
+  }
+  return undefined;
+}
+
+function pbPath(bytes, ...fields) {
+  for (const field of fields) {
+    const value = bytes instanceof Uint8Array ? pbFirst(bytes, field) : undefined;
+    bytes = value instanceof Uint8Array ? value : null;
+  }
+  return bytes;
+}
+
+function pbString(bytes, field) {
+  const value = bytes instanceof Uint8Array ? pbFirst(bytes, field) : undefined;
+  return value instanceof Uint8Array ? new TextDecoder().decode(value) : "";
+}
+
+// One backchannel item -> the frame shape readGeminiFrames yields.
+// Layout: 2{7{1{1: final flag, 4{4: response (StreamGenerate inner)}}}}.
+function parseProcessSessionItem(item) {
+  const turn = pbPath(base64ToBytes(item), 2, 7, 1);
+  if (!turn) return null;
+  const frame = { texts: [], actualModel: "", images: [], conversation: {}, done: pbFirst(turn, 1) === 1 };
+  const inner = pbPath(turn, 4, 4);
+  if (!inner) return frame;
+  const ids = pbPath(inner, 2);
+  if (ids) {
+    const cid = pbString(ids, 1), rid = pbString(ids, 2);
+    if (cid) frame.conversation.cid = cid.slice(0, 200);
+    if (rid) frame.conversation.rid = rid.slice(0, 200);
+  }
+  const text = pbString(pbPath(inner, 5, 2), 1);
+  if (text) frame.texts.push(text);
+  const label = pbString(inner, 43);
+  if (ACTUAL_MODEL_RE.test(label)) frame.actualModel = label;
+  return frame;
+}
+
+// WebChannel backchannel: "<length>\n<JSON [[aid, [item]], ...]>" chunks.
+async function* webChannelItems(response, signal) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "", total = 0;
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) return;
+      total += value.byteLength;
+      if (total > MAX_GENERATION_BYTES) throw resourceLimit("processSession stream exceeds 32 MiB");
+      buffer += decoder.decode(value, { stream: true });
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline < 0) break;
+        const length = Number(buffer.slice(0, newline));
+        if (!Number.isSafeInteger(length) || length > MAX_FRAME_CHARS) throw new Error("processSession: invalid chunk length");
+        if (buffer.length < newline + 1 + length) break;
+        const chunk = buffer.slice(newline + 1, newline + 1 + length);
+        buffer = buffer.slice(newline + 1 + length);
+        for (const entry of JSON.parse(chunk)) {
+          if (Array.isArray(entry)) yield [Number(entry[0]) || 0, Array.isArray(entry[1]) ? entry[1][0] : entry[1]];
+        }
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch (_) {}
+  }
+}
+
+// Guests have no model catalog; GetUserStatus without a token returns their
+// Auto row, which the web client also sends.
+async function processSessionModelHeader(cfg, modelHeader) {
+  if (modelHeader) return JSON.parse(modelHeader);
+  if (_guestSessionModel.header && Date.now() - _guestSessionModel.ts < MODEL_CATALOG_TTL_SEC * 1000) {
+    return [..._guestSessionModel.header];
+  }
+  const { raw } = await executeBatchRpc(cfg, MODEL_STATUS_RPC, "[]", "");
+  const status = extractRpcPayload(raw, MODEL_STATUS_RPC);
+  const row = (Array.isArray(status?.[15]) ? status[15] : []).find(validModelRow);
+  if (!row) throw new Error("guest GetUserStatus returned no model");
+  const { capacity, capacity_field } = computeAccountCapacity(status);
+  const header = JSON.parse(buildModelSelectHeader(row[0].trim(), modelNumber(row), capacity, capacity_field));
+  _guestSessionModel = { header, ts: Date.now() };
+  return [...header];
+}
+
+function processSessionEligible(cfg, fileRefs, extra) {
+  // ponytail: text only; uploads and image-tool settings stay on StreamGenerate
+  // until their protobuf fields are verified against the web client.
+  return cfg.process_session !== false && !fileRefs?.length
+    && !(extra && (49 in extra || 55 in extra))
+    && !Object.hasOwn(IMAGE_ASPECT_RATIOS, cfg.image_aspect_ratio);
+}
+
+async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra, modelHeader, signal) {
+  const begun = Date.now();
+  const tokens = await getPageTokens(cfg, signal);
+  if (!tokens.api_key || !tokens.server_token) throw new Error("processSession page tokens missing");
+  const header = await processSessionModelHeader(cfg, modelHeader);
+  const mode = header.at(-1);
+  const language = "en";
+  const uuid = globalThis.crypto.randomUUID().toUpperCase();
+  header[6] = language;
+  header[8] = new PbPacked(Array.isArray(header[8]) ? header[8] : []);
+  header[17] = [cfg.gemini_bl];
+
+  // Same message as StreamGenerate; the overrides match the web client.
+  const inner = buildInner(prompt, modelId === GUEST_MODE ? mode : modelId, thinkingLevel, null, extra);
+  inner[SLOT.META] = null;
+  inner[SLOT.FLAGS_6] = [1];
+  inner[SLOT.THINK_MODE] = [[0]];
+  inner[SLOT.FLAGS_30] = null;
+  inner[49] ??= 0;
+  inner[SLOT.REQUEST_ID] = uuid;
+  inner[SLOT.FLAGS_68] = 2;
+  inner[91] = 0;
+  inner[96] = 0;
+  inner[98] = 1;
+  const request = pbEncode([[[1, header[4] || "", language, uuid], 0, null, null, null, null, null,
+    [null, null, null, null, [pbEncode(inner), null, null, 1]]]]);
+  const message = pbEncode([null, [1, null, null, null, null, null, null, null, [prompt]]]);
+
+  const httpHeaders = [
+    cfg.cookie ? ["Authorization", await makeSapisidHashes(cfg)] : null,
+    cfg.cookie ? ["X-Goog-AuthUser", String(cfg.auth_user ?? 0)] : null,
+    ["X-Goog-Api-Key", tokens.api_key],
+    ["X-Server-Token", tokens.server_token],
+    ["x-goog-ext-525001261-bin", encodeImageBase64(pbEncode(header))],
+    ["x-goog-ext-73010989-bin", "CAA="],
+    ["x-goog-ext-525005358-bin", encodeImageBase64(pbEncode([uuid, 1]))],
+    ["x-goog-ext-73010990-bin", "CAAQABgA"],
+    ["X-WebChannel-Content-Type", "application/x-protobuf"],
+  ].filter((entry) => entry && entry[1]).map(([name, value]) => `${name}:${value}`).join("\r\n") + "\r\n";
+
+  const baseHeaders = {
+    "User-Agent": _UA,
+    "Origin": "https://gemini.google.com",
+    "Referer": "https://gemini.google.com/",
+    "Accept-Language": "en-US,en;q=0.9",
+  };
+  const formHeaders = { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" };
+  const call = (url, init) => {
+    const headers = { ...init.headers };
+    const cookie = requestCookieHeader(cfg, url);
+    if (cookie) headers.Cookie = cookie;
+    return httpFetch(url, { ...init, headers, timeoutMs: cfg.request_timeout_sec * 1000, socket: cfg.upstream_socket, signal });
+  };
+  const zx = () => Math.random().toString(36).slice(2, 14);
+  const rid = 10000 + Math.floor(Math.random() * 80000);
+
+  const handshake = await call(`${PROCESS_SESSION_URL}?VER=8&RID=${rid}&CVER=22&X-HTTP-Session-Id=gsessionid`
+    + `&%24httpHeaders=${encodeURIComponent(httpHeaders)}&zx=${zx()}&t=1`, { method: "POST", headers: formHeaders, body: "count=0" });
+  const handshakeText = await readLimitedText(handshake, 65536, 502, signal);
+  const sid = (/\["c","([^"]+)"/.exec(handshakeText) || [])[1];
+  const gsessionid = handshake.headers.get("x-http-session-id") || "";
+  if (!handshake.ok || !sid) throw new Error(`processSession handshake returned ${handshake.status}`);
+  const session = `VER=8&gsessionid=${encodeURIComponent(gsessionid)}&SID=${encodeURIComponent(sid)}`;
+
+  const sent = await call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 1}&AID=0&zx=${zx()}&t=1`, {
+    method: "POST",
+    headers: formHeaders,
+    body: `count=2&ofs=0&req0___data__=${encodeURIComponent(encodeImageBase64(request))}`
+      + `&req1___data__=${encodeURIComponent(encodeImageBase64(message))}`,
+  });
+  await readLimitedText(sent, 65536, 502, signal);
+  if (!sent.ok) throw new Error(`processSession send returned ${sent.status}`);
+
+  let aid = 0;
+  try {
+    const stream = await call(`${PROCESS_SESSION_URL}?${session}&RID=rpc&AID=0&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`, {
+      method: "GET",
+      headers: baseHeaders,
+    });
+    if (!stream.ok) throw new Error(`processSession stream returned ${stream.status}`);
+    const started = Date.now();
+    let sawText = false;
+    for await (const [id, item] of webChannelItems(stream, signal)) {
+      aid = id;
+      if (item === "noop") {
+        // Keep-alives arrive every 30 s; after ~a minute without text, let
+        // the caller fall back to StreamGenerate.
+        if (!sawText && Date.now() - started > 55000) throw new Error("processSession produced no text within 55 s");
+        continue;
+      }
+      if (typeof item !== "string") continue;
+      const frame = parseProcessSessionItem(item);
+      if (!frame) continue;
+      if (frame.texts.length && !sawText) {
+        sawText = true;
+        log(cfg, `processSession first text after ${Date.now() - begun}ms`);
+      }
+      yield frame;
+      if (frame.done) return;
+    }
+  } finally {
+    // Close the turn the way the web client does; best effort.
+    try {
+      const closed = await call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 2}&AID=${aid}&zx=${zx()}&t=1`, {
+        method: "POST",
+        headers: formHeaders,
+        body: `count=1&ofs=2&req0___data__=${encodeURIComponent(encodeImageBase64(pbEncode([null, null, null, [1]])))}`,
+      });
+      await closed.body?.cancel?.();
+    } catch (_) {}
+  }
 }
 
 // ─── Socket 上游(绕开 fetch)──────────────────────────────────────────────────
@@ -1774,6 +2067,9 @@ function extractPageTokens(html) {
     ["at", /"SNlM0e":"([^"]+)"/],
     ["session_id", /"FdrFJe":"([^"]+)"/],
     ["language", /"TuX5cc":"([^"]+)"/],
+    // processSession: browser API key and per-page server token.
+    ["api_key", /"d2zJAe":"([^"]+)"/],
+    ["server_token", /"PI9WOb":"([^"]+)"/],
   ]) {
     const match = pattern.exec(html || "");
     if (match) tokens[key] = match[1];
@@ -2471,9 +2767,12 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
     throw e;
   }
   let lastErr;
+  // processSession first; any failure before text falls back to StreamGenerate
+  // without using up a retry.
+  let viaSession = processSessionEligible(cfg, fileRefs, extra);
   for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
     try {
-      const resp = await httpFetch(url, {
+      const resp = viaSession ? { ok: true, status: 200, headers: new Headers() } : await httpFetch(url, {
         method: "POST",
         headers,
         body,
@@ -2485,13 +2784,17 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
       let lastText = "", actualModel = "";
       const images = new Map();
       const conversation = {};
-      for await (const frame of readGeminiFrames(resp, stats)) {
+      const frames = viaSession
+        ? processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra, modelHeader, cfg.request_signal)
+        : readGeminiFrames(resp, stats);
+      for await (const frame of frames) {
         Object.assign(conversation, frame.conversation);
         collectGeneratedImages(images, frame.images);
         if (frame.actualModel) actualModel = frame.actualModel;
         for (const text of frame.texts) if (text.length > lastText.length) lastText = text;
       }
       const text = cleanText(lastText);
+      if (viaSession && !text && !images.size) throw new Error("processSession returned no text");
       if (!resp.ok || (!text && !images.size)) {
         log(cfg, `upstream status=${resp.status} rawLen=${stats.rawLength} parsedLen=${text.length} snippet=${JSON.stringify(stats.snippet)}`);
       }
@@ -2508,6 +2811,12 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
       };
     } catch (e) {
     if (cfg.request_signal?.aborted || e.code === "resource_limit") throw e;
+      if (viaSession) {
+        log(cfg, `processSession failed; using StreamGenerate: ${e}`);
+        viaSession = false;
+        attempt--;
+        continue;
+      }
       lastErr = e;
       if (attempt < cfg.retry_attempts - 1) {
         log(cfg, `Retry ${attempt + 1}/${cfg.retry_attempts}: ${e}`);
@@ -2553,10 +2862,13 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
   }
   let lastErr;
   let yielded = false;
+  // processSession first; it falls back to StreamGenerate only before any
+  // text was sent, so the client never sees a duplicate answer.
+  let viaSession = processSessionEligible(cfg, fileRefs, extra);
 
   for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
     try {
-      const resp = await httpFetch(url, {
+      const resp = viaSession ? { ok: true, status: 200 } : await httpFetch(url, {
         method: "POST",
         headers,
         body,
@@ -2567,7 +2879,10 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
       let prevLength = 0, started = false, actualModel = "";
       const images = new Map();
       const conversation = {};
-      for await (const frame of readGeminiFrames(resp, undefined, signal)) {
+      const frames = viaSession
+        ? processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra, modelHeader, signal)
+        : readGeminiFrames(resp, undefined, signal);
+      for await (const frame of frames) {
         Object.assign(conversation, frame.conversation);
         collectGeneratedImages(images, frame.images);
         if (frame.actualModel && frame.actualModel !== actualModel) {
@@ -2592,10 +2907,16 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
         yielded = true;
         if (onImages) await onImages(finishGeneratedImages(images, conversation));
       }
-      if (!yielded && cfg.cookie) throw new Error(`authenticated stream returned ${resp.status} without usable content`);
+      if (!yielded && (cfg.cookie || viaSession)) throw new Error(`${viaSession ? "processSession" : "authenticated stream"} returned ${resp.status} without usable content`);
       return;
     } catch (e) {
     if (signal?.aborted || e.code === "resource_limit") throw e;
+      if (viaSession && !yielded) {
+        log(cfg, `processSession failed; using StreamGenerate: ${e}`);
+        viaSession = false;
+        attempt--;
+        continue;
+      }
       lastErr = e;
       if (!yielded && attempt < cfg.retry_attempts - 1) {
         log(cfg, `Stream retry ${attempt + 1}/${cfg.retry_attempts}: ${e}`);
@@ -5730,7 +6051,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.node)
     parseAuthPayload, cookieSummary, authCacheKey,
     getSetCookieValues, importedCookieJar, normalizeCookieJar, cookieHeaderForUrl, serializeCookieJar, cookieRotationPlan,
     parseSetCookie, mergeCookieJar, mergeRotatedCookies, cookieSessionKey,
-    buildPayload, getUrl, buildHeaders, cleanText, completionImages, decodeImageLink, isGeneratedImageUrl,
+    buildPayload, getUrl, buildHeaders, cleanText, pbEncode, parseProcessSessionItem, processSessionEligible, completionImages, decodeImageLink, isGeneratedImageUrl,
     extractTextsFromLine, extractResponseText, extractActualModel, routeStatus, generate, generateResult, generateStream,
     messagesToPrompt, parseToolCalls, toOpenAIStreamToolCallDeltas, googleContentsToPrompt, parseGoogleFunctionCalls,
     makeSapisidHash, parseImageUrl, extractGeminiBl, extractPageTokens, hasAuthenticatedPageMarkers, extractXsrfToken, getPageTokens, refreshGeminiBl, uploadImage, resolveImages,

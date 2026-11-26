@@ -31,8 +31,9 @@
 
 <p align="center"><sub>Live deployment capture. The API key is masked and no Cookie value is displayed.</sub></p>
 
-GeminiWeb2API translates Gemini Web's StreamGenerate protocol into familiar
-OpenAI and Google AI request/response formats. It runs entirely on Cloudflare
+GeminiWeb2API translates Gemini Web's generation protocols (processSession,
+with StreamGenerate as the fallback) into familiar OpenAI and Google AI
+request/response formats. It runs entirely on Cloudflare
 Workers and includes a browser console for model discovery, Cookie management,
 health checks, and live requests.
 
@@ -404,6 +405,7 @@ secret with the same name. Keep `API_KEYS` in Cloudflare Secrets.
 | `GEMINI_BL` | No | Auto-detected fallback | Gemini Web build used if automatic discovery fails |
 | `GEMINI_ORIGIN` | No | `https://gemini.google.com` | Upstream origin or a clean-IP relay |
 | `UPSTREAM_SOCKET` | No | `true` | Prefer raw TCP before falling back to `fetch` |
+| `PROCESS_SESSION` | No | `true` | Generate text through Gemini Web's processSession; `false` uses only StreamGenerate |
 | `DEFAULT_MODEL` | No | `""` | Preferred alias; otherwise Flash Standard or guest auto |
 | `RETRY_ATTEMPTS` | No | `3` | Maximum upstream attempts |
 | `RETRY_DELAY_SEC` | No | `2` | Delay between retries |
@@ -520,7 +522,8 @@ fresh Firefox session and closing that browser session after export.
 | `401 invalid api key` | Confirm the configured `API_KEYS` value and send it with a supported header |
 | `503 api_keys_required_with_cookie` | Add `API_KEYS`; signed-in sessions are never exposed without protection |
 | Pro requests fall back | Inspect `upstream_model` and `route_status`; verify that the account has Pro access |
-| Cookie refresh reports `reauth_required` | Export a fresh Cookie from a signed-in Gemini browser session |
+| Cookie refresh reports `reauth_required` | Import the full Cookie header (Chrome splits it into several `cookie:` lines; copy all of them). `__Secure-1PSID` and `__Secure-1PSIDTS` alone now redirect to Google sign-in |
+| Text requests are slow or hang | Logs show `processSession first text after …ms` or `processSession failed; using StreamGenerate`; set `PROCESS_SESSION=false` to bypass processSession |
 
 `GEMINI_BL` is discovered from Gemini's app page during upstream operations.
 The page's `cfb2h` value is authoritative regardless of its server prefix,
