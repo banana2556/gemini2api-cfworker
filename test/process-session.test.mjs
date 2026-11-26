@@ -27,7 +27,7 @@ function streamGenerateRaw(text) {
   return `)]}'\n\n${JSON.stringify([['wrb.fr', null, JSON.stringify(inner)]])}\n`;
 }
 
-function upstream({ handshakeStatus = 200 } = {}) {
+function upstream({ handshakeStatus = 200, replies = ['Hello from session'] } = {}) {
   const calls = { handshake: [], send: [], stream: 0, close: 0, streamGenerate: 0 };
   const fetch = async (input, init = {}) => {
     const url = String(typeof input === 'string' ? input : input.url);
@@ -42,11 +42,12 @@ function upstream({ handshakeStatus = 200 } = {}) {
         return new Response('8\n[0,0,7]\n');
       }
       if (body.startsWith('count=1')) { calls.close += 1; return new Response('8\n[1,6,7]\n'); }
+      const reply = replies[Math.min(calls.stream, replies.length - 1)];
       calls.stream += 1;
       assert.match(url, /gsessionid=gs-1/);
       assert.match(url, /SID=sid-1/);
-      return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, 'Hello', false)]]])
-        + chunk([[3, [sessionItem(2, 'Hello from session', true)]]]));
+      return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, reply.slice(0, 5), false)]]])
+        + chunk([[3, [sessionItem(2, reply, true)]]]));
     }
     if (url.includes('StreamGenerate')) {
       calls.streamGenerate += 1;
@@ -97,6 +98,29 @@ test('a failed processSession handshake falls back to StreamGenerate without a r
     const result = await api.generateResult(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, '');
     assert.equal(result.text, 'Hello from StreamGenerate');
     assert.equal(mock.calls.streamGenerate, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a canned failure retries processSession once, then falls back to StreamGenerate', async () => {
+  const originalFetch = globalThis.fetch;
+  api.__setConnect(null);
+  try {
+    const once = upstream({ replies: ['Sorry, something went wrong. Please try your request again.', 'Hello from session'] });
+    globalThis.fetch = once.fetch;
+    const retried = await api.generateResult(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, '');
+    assert.equal(retried.text, 'Hello from session');
+    assert.equal(once.calls.stream, 2);
+    assert.equal(once.calls.streamGenerate, 0);
+
+    const twice = upstream({ replies: ['I seem to be encountering an error. Can you try again?'] });
+    globalThis.fetch = twice.fetch;
+    const chunks = [];
+    for await (const delta of api.generateStream(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, null, '')) chunks.push(delta);
+    assert.equal(chunks.join(''), 'Hello from StreamGenerate');
+    assert.equal(twice.calls.stream, 2);
+    assert.equal(twice.calls.streamGenerate, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

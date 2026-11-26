@@ -1513,6 +1513,10 @@ async function buildHeaders(cfg, modelHeader) {
 // fallback. Requests without the page's X-Server-Token or a model header hang
 // silently, so both are always sent.
 const PROCESS_SESSION_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
+// Gemini sometimes answers with a canned failure instead of an error status.
+// processSession did so in about 1 of 4 turns on 2026-11-26 (StreamGenerate:
+// none seen), with no structural marker, so match the text.
+const CANNED_FAILURE_RE = /^(?:Sorry, something went wrong|I seem to be encountering an error|I encountered an error|I'm having a hard time fulfilling)/i;
 let _guestSessionModel = { header: null, ts: 0 };
 
 // A packed repeated scalar (jspb [4,5,6,8]) rather than a nested message.
@@ -1748,6 +1752,17 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
     if (!stream.ok) throw new Error(`processSession stream returned ${stream.status}`);
     const started = Date.now();
     let sawText = false;
+    // Hold frames until the answer is clearly not a canned failure.
+    let held = [];
+    const release = () => {
+      const text = (held.findLast((f) => f.texts.length)?.texts.at(-1) || "").trim();
+      if (CANNED_FAILURE_RE.test(text)) {
+        throw Object.assign(new Error(`processSession canned failure: ${text.slice(0, 80)}`), { code: "canned_failure" });
+      }
+      const frames = held;
+      held = null;
+      return frames;
+    };
     for await (const [id, item] of webChannelItems(stream, signal)) {
       aid = id;
       if (item === "noop") {
@@ -1763,9 +1778,16 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
         sawText = true;
         log(cfg, `processSession first text after ${Date.now() - begun}ms`);
       }
-      yield frame;
+      if (held) {
+        held.push(frame);
+        if (!frame.done && (frame.texts.at(-1) || "").length < 200) continue;
+        yield* release();
+      } else {
+        yield frame;
+      }
       if (frame.done) return;
     }
+    if (held) yield* release();
   } finally {
     // Close the turn the way the web client does; best effort.
     try {
@@ -2770,6 +2792,7 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
   // processSession first; any failure before text falls back to StreamGenerate
   // without using up a retry.
   let viaSession = processSessionEligible(cfg, fileRefs, extra);
+  let sessionRetried = false;
   for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
     try {
       const resp = viaSession ? { ok: true, status: 200, headers: new Headers() } : await httpFetch(url, {
@@ -2812,8 +2835,10 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
     } catch (e) {
     if (cfg.request_signal?.aborted || e.code === "resource_limit") throw e;
       if (viaSession) {
-        log(cfg, `processSession failed; using StreamGenerate: ${e}`);
-        viaSession = false;
+        // One more processSession turn after a canned failure, else StreamGenerate.
+        viaSession = e.code === "canned_failure" && !sessionRetried;
+        sessionRetried = true;
+        log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;
         continue;
       }
@@ -2865,6 +2890,7 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
   // processSession first; it falls back to StreamGenerate only before any
   // text was sent, so the client never sees a duplicate answer.
   let viaSession = processSessionEligible(cfg, fileRefs, extra);
+  let sessionRetried = false;
 
   for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
     try {
@@ -2912,8 +2938,10 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
     } catch (e) {
     if (signal?.aborted || e.code === "resource_limit") throw e;
       if (viaSession && !yielded) {
-        log(cfg, `processSession failed; using StreamGenerate: ${e}`);
-        viaSession = false;
+        // One more processSession turn after a canned failure, else StreamGenerate.
+        viaSession = e.code === "canned_failure" && !sessionRetried;
+        sessionRetried = true;
+        log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;
         continue;
       }
