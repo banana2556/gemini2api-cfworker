@@ -170,6 +170,17 @@ test("Pro model header uses the GetUserStatus primary ID and account capacity", 
   assert.equal(resolveModel("gemini-auto", "", guestModelCatalog()).header, "");
 });
 
+test("several DevTools cookie: lines merge, even with the line breaks dropped", () => {
+  // Chrome splits HTTP/2 cookies into several "cookie:" header lines; pasting
+  // only the first one (NID/OSID/COMPASS) lost every session cookie.
+  const lines = "cookie: NID=n; __Secure-OSID=o\ncookie: SID=s; SAPISID=sapi; __Secure-1PSID=p";
+  for (const raw of [lines, lines.replace("\n", "")]) {
+    const parsed = parseAuthPayload(raw, true);
+    assert.equal(parsed.cookie, "SID=s; SAPISID=sapi; NID=n; __Secure-1PSID=p; __Secure-OSID=o");
+    assert.equal(parsed.sapisid, "sapi");
+  }
+});
+
 test("raw Cookie and gemini-auth JSON preserve account metadata", async () => {
   const raw = "NID=534=value=with=equals; SAPISID=sapi/value; __Secure-1PSID=session; S=a=b";
   const parsed = parseAuthPayload(raw, true);

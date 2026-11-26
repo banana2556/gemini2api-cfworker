@@ -749,11 +749,14 @@ function parseAuthPayload(input, strict = false) {
   const cookieInput = extractCookieInput(payload);
   const cookieList = cookieInput.cookieList;
   const rawCookie = cookieInput.rawCookie
-    .replace(/^cookie\s*:\s*/i, "")
+    // DevTools lists HTTP/2 cookies as several "cookie:" lines, and a
+    // single-line input drops the breaks between them; split on each label.
+    .replace(/cookie[\t ]*:[\t ]*/gi, "; ")
     .replace(/[\r\n]+[\t ]*/g, " ")
     .replace(/\\([_*])/g, "$1")
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .trim();
+    .trim()
+    .replace(/^[;\s]+/, "");
   const cookieJar = normalizeCookieJar(cookieList, rawCookie);
   const cookie = serializeCookieJar(cookieJar) || serializeCookiePairs(parseCookiePairs(rawCookie));
   const pairs = parseCookiePairs(cookie);
@@ -4812,18 +4815,19 @@ function dashboardResponse(cfg) {
               <li>按 F12 →「儲存空間」→「Cookie」，選取 Gemini 或 Google 對應的網域。</li>
               <li>找到 <code>__Secure-1PSID</code>，複製「值」欄位的完整內容，貼到第一格。</li>
               <li>找到 <code>__Secure-1PSIDTS</code>，複製完整值貼到第二格；找不到時可留空。</li>
+              <li>若兩個值驗證失敗（Google 現在通常需要完整 Cookie）：在 Gemini 頁面按 F12 →「網路」並重新整理，點 <code>app</code> 請求，把請求標頭裡<strong>每一行</strong> <code>cookie:</code> 都複製起來貼到第一格（Chrome 會拆成好幾行）。</li>
             </ol>
           </details>
           <form id="cookie-import-form">
           <label class="cookie-field" for="import-1psid">
             <span><code>__Secure-1PSID</code><small>必填</small></span>
-            <input id="import-1psid" type="password" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="import-hint" placeholder="貼上 __Secure-1PSID 的值">
+            <input id="import-1psid" type="password" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="import-hint" placeholder="貼上 __Secure-1PSID 的值，或整串 Cookie">
           </label>
           <label class="cookie-field" for="import-1psidts">
             <span><code>__Secure-1PSIDTS</code><small>選填</small></span>
             <input id="import-1psidts" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="import-hint" placeholder="貼上 __Secure-1PSIDTS 的值；沒有可留空">
           </label>
-          <p class="hint" id="import-hint">只需貼上「值」，不必附 Cookie 名稱或其他內容。</p>
+          <p class="hint" id="import-hint">貼上兩個「值」即可；也可在第一格貼整串 Cookie（含 SID、SAPISID 等）。</p>
           <div class="actions">
             <button class="btn primary" id="do-import" type="submit">匯入並驗證</button>
             <button class="btn" id="do-refresh" type="button">手動重新整理</button>
@@ -5214,12 +5218,14 @@ function dashboardResponse(cfg) {
         $("import-1psid").focus();
         return;
       }
-      if ([psid, psidts].some(function (value) { return value.indexOf(";") !== -1 || /^__Secure-[^=]+=/.test(value); })) {
-        importNote("請只貼上各項的值，不要包含 Cookie 名稱或整段 Cookie。", true);
+      // A full Cookie header ("SID=...; SAPISID=...") goes to the server as-is.
+      var fullCookie = psid.indexOf("=") !== -1 && (psid.indexOf(";") !== -1 || /^cookie:/i.test(psid));
+      if (!fullCookie && [psid, psidts].some(function (value) { return value.indexOf(";") !== -1 || /^__Secure-[^=]+=/.test(value); })) {
+        importNote("請只貼上各項的值，或在第一格貼上整串 Cookie。", true);
         return;
       }
-      var auth = { "__Secure-1PSID": psid };
-      if (psidts) auth["__Secure-1PSIDTS"] = psidts;
+      var auth = fullCookie ? psid : { "__Secure-1PSID": psid };
+      if (!fullCookie && psidts) auth["__Secure-1PSIDTS"] = psidts;
       importAction($("do-import"), async function () {
         await api("/admin/cookie", {
           method: "PUT",
