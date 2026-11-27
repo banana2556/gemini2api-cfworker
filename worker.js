@@ -1765,7 +1765,7 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
     const release = () => {
       const text = (held.findLast((f) => f.texts.length)?.texts.at(-1) || "").trim();
       if (CANNED_FAILURE_RE.test(text)) {
-        throw Object.assign(new Error(`processSession canned failure: ${text.slice(0, 80)}`), { code: "canned_failure" });
+        throw Object.assign(new Error(`processSession canned failure: ${text.slice(0, 80)}`), { code: "session_retryable" });
       }
       const frames = held;
       held = null;
@@ -1779,6 +1779,8 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
         if (!sawText && Date.now() - started > 55000) throw new Error("processSession produced no text within 55 s");
         continue;
       }
+      // WebChannel "close": the server ended this session; no text will follow.
+      if (item === "close") throw Object.assign(new Error("processSession closed by the server"), { code: "session_retryable" });
       if (typeof item !== "string") continue;
       let frame;
       try {
@@ -2859,8 +2861,8 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
     } catch (e) {
     if (cfg.request_signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
       if (viaSession) {
-        // One more processSession turn after a canned failure, else StreamGenerate.
-        viaSession = e.code === "canned_failure" && !sessionRetried;
+        // One more processSession turn after a canned failure or a server close, else StreamGenerate.
+        viaSession = e.code === "session_retryable" && !sessionRetried;
         sessionRetried = true;
         log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;
@@ -2962,8 +2964,8 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
     } catch (e) {
     if (signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
       if (viaSession && !yielded) {
-        // One more processSession turn after a canned failure, else StreamGenerate.
-        viaSession = e.code === "canned_failure" && !sessionRetried;
+        // One more processSession turn after a canned failure or a server close, else StreamGenerate.
+        viaSession = e.code === "session_retryable" && !sessionRetried;
         sessionRetried = true;
         log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;

@@ -46,6 +46,8 @@ function upstream({ handshakeStatus = 200, replies = ['Hello from session'] } = 
       calls.stream += 1;
       assert.match(url, /gsessionid=gs-1/);
       assert.match(url, /SID=sid-1/);
+      // A WebChannel "close" ends the session without any text.
+      if (reply === 'CLOSE') return new Response(chunk([[1, ['noop']]]) + chunk([[2, ['close']]]));
       // Production (Cloudflare NRT) sent items atob() rejects: base64url
       // without padding, plus items that are not base64 at all.
       return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, reply.slice(0, 5), false)]]])
@@ -180,6 +182,23 @@ test('an empty upstream answer is an error in every API format, never response t
     assert.doesNotMatch(googleStream, /STOP/);
 
     for (const body of [chatStream, googleStream]) assert.doesNotMatch(body, /⚠️|unable to generate/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a server close retries processSession at once instead of waiting for the text timeout', async () => {
+  const originalFetch = globalThis.fetch;
+  const mock = upstream({ replies: ['CLOSE', 'Hello from session'] });
+  globalThis.fetch = mock.fetch;
+  api.__setConnect(null);
+  try {
+    const started = Date.now();
+    const result = await api.generateResult(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, '');
+    assert.equal(result.text, 'Hello from session');
+    assert.equal(mock.calls.stream, 2);
+    assert.equal(mock.calls.streamGenerate, 0);
+    assert.ok(Date.now() - started < 5000);
   } finally {
     globalThis.fetch = originalFetch;
   }
