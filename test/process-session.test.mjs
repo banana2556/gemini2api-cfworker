@@ -6,13 +6,13 @@ const api = globalThis.__GEMINI_WORKER_TEST__;
 const SESSION = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
 
 // Backchannel item as observed 2026-11-26: 2{1:seq 7{1{1:final 4{4:response}}}}.
-function sessionItem(seq, text, final) {
+function sessionItem(seq, text, final, encoding = 'base64') {
   const response = [];
   response[1] = ['c_session', 'r_session'];
   response[4] = ['rc_session', [text]];
   response[42] = '4 Hydrogen';
   const turn = [final ? 1 : 0, null, null, [null, null, null, api.pbEncode(response)]];
-  return Buffer.from(api.pbEncode([null, [seq, null, null, null, null, null, [turn]]])).toString('base64');
+  return Buffer.from(api.pbEncode([null, [seq, null, null, null, null, null, [turn]]])).toString(encoding);
 }
 
 function chunk(entries) {
@@ -46,8 +46,10 @@ function upstream({ handshakeStatus = 200, replies = ['Hello from session'] } = 
       calls.stream += 1;
       assert.match(url, /gsessionid=gs-1/);
       assert.match(url, /SID=sid-1/);
+      // Production (Cloudflare NRT) sent items atob() rejects: base64url
+      // without padding, plus items that are not base64 at all.
       return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, reply.slice(0, 5), false)]]])
-        + chunk([[3, [sessionItem(2, reply, true)]]]));
+        + chunk([[3, ['not*base64']]]) + chunk([[4, [sessionItem(2, reply, true, 'base64url')]]]));
     }
     if (url.includes('StreamGenerate')) {
       calls.streamGenerate += 1;
@@ -178,6 +180,32 @@ test('an empty upstream answer is an error in every API format, never response t
     assert.doesNotMatch(googleStream, /STOP/);
 
     for (const body of [chatStream, googleStream]) assert.doesNotMatch(body, /⚠️|unable to generate/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a Gemini region refusal (1060) fails fast with a clear error instead of retrying', async () => {
+  const originalFetch = globalThis.fetch;
+  api.__setConnect(null);
+  let streamGenerate = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(typeof input === 'string' ? input : input.url);
+    if (url.includes('StreamGenerate')) {
+      streamGenerate += 1;
+      const error = [9, null, [['type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', [1060, null, "Gemini isn't available in your region yet. (1060)"]]]];
+      return new Response(`)]}'\n\n${JSON.stringify([['wrb.fr', null, null, null, null, error]])}\n`);
+    }
+    return new Response('{"cfb2h":"boq_gemini-web-uiserver_test"}');
+  };
+  try {
+    const response = await worker.fetch(new Request('https://worker.example/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-auto', messages: [{ role: 'user', content: 'hi' }] }),
+    }), { UPSTREAM_SOCKET: 'false', LOG_REQUESTS: 'false', RETRY_ATTEMPTS: '3', PROCESS_SESSION: 'false' });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error.message, /BardErrorInfo 1060.*GENERATION_LOCATION/);
+    assert.equal(streamGenerate, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

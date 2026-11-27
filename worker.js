@@ -23,6 +23,7 @@
  *   GEMINI_ORIGIN        上游源站;部署被 Google 429 限流时,指向干净 IP 的反向代理
  *   UPSTREAM_SOCKET      true/false;true=上游优先用裸 socket(绕开 fetch 的 429)
  *   PROCESS_SESSION      true/false;true=文字生成先走 processSession,失败回退 StreamGenerate
+ *   GENERATION_LOCATION  生成用 Durable Object 的 locationHint(如 wnam);出口地区被 Gemini 拒绝(1060)时设定
  *   DEFAULT_MODEL        默认模型名
  *   RETRY_ATTEMPTS / RETRY_DELAY_SEC / REQUEST_TIMEOUT_SEC   整数
  *   LOG_REQUESTS         true/false
@@ -866,6 +867,7 @@ function getConfig(env) {
     gemini_origin: String(envOr(env, "GEMINI_ORIGIN", CONFIG.GEMINI_ORIGIN)).replace(/\/$/, ""),
     upstream_socket: parseBool(envOr(env, "UPSTREAM_SOCKET", CONFIG.UPSTREAM_SOCKET), true),
     process_session: parseBool(envOr(env, "PROCESS_SESSION", CONFIG.PROCESS_SESSION), true),
+    generation_location: String(envOr(env, "GENERATION_LOCATION", "") || "").trim(),
     default_model: envOr(env, "DEFAULT_MODEL", CONFIG.DEFAULT_MODEL),
     retry_attempts: parseIntDefault(envOr(env, "RETRY_ATTEMPTS", CONFIG.RETRY_ATTEMPTS), 3),
     retry_delay_sec: parseIntDefault(envOr(env, "RETRY_DELAY_SEC", CONFIG.RETRY_DELAY_SEC), 2),
@@ -1596,7 +1598,9 @@ function pbString(bytes, field) {
 // One backchannel item -> the frame shape readGeminiFrames yields.
 // Layout: 2{7{1{1: final flag, 4{4: response (StreamGenerate inner)}}}}.
 function parseProcessSessionItem(item) {
-  const turn = pbPath(base64ToBytes(item), 2, 7, 1);
+  // Items arrive as base64 or base64url, sometimes without padding.
+  const b64 = String(item).replace(/-/g, "+").replace(/_/g, "/");
+  const turn = pbPath(base64ToBytes(b64 + "=".repeat((4 - (b64.length % 4)) % 4)), 2, 7, 1);
   if (!turn) return null;
   const frame = { texts: [], actualModel: "", images: [], conversation: {}, done: pbFirst(turn, 1) === 1 };
   const inner = pbPath(turn, 4, 4);
@@ -1776,7 +1780,14 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
         continue;
       }
       if (typeof item !== "string") continue;
-      const frame = parseProcessSessionItem(item);
+      let frame;
+      try {
+        frame = parseProcessSessionItem(item);
+      } catch (e) {
+        // An unknown item must not fail the whole turn.
+        log(cfg, `processSession skipped an undecodable item (${String(item).slice(0, 40)}): ${e}`);
+        continue;
+      }
       if (!frame) continue;
       if (frame.texts.length && !sawText) {
         sawText = true;
@@ -2708,6 +2719,14 @@ function extractActualModel(raw) {
   return actualModel;
 }
 
+// BardErrorInfo 1060: Google refuses Gemini for this Worker's egress region
+// (seen from Cloudflare NRT while SJC worked). Retries and the guest
+// fallback hit the same wall, so callers fail fast with this message.
+function regionUnavailable() {
+  return Object.assign(new Error("Gemini isn't available in this Worker's egress region (BardErrorInfo 1060); "
+    + "set GENERATION_LOCATION (e.g. wnam) to run generation elsewhere"), { code: "region_unavailable" });
+}
+
 async function* readGeminiFrames(response, stats = { rawLength: 0, snippet: "" }, signal) {
   if (!response.body) { signal?.throwIfAborted(); return; }
   const reader = response.body.getReader();
@@ -2735,6 +2754,7 @@ async function* readGeminiFrames(response, stats = { rawLength: 0, snippet: "" }
         if (newline < 0) { parts.push(piece); break; }
         const line = parts.length ? parts.join("") + piece : piece;
         parts = []; lineLength = 0;
+        if (line.includes('BardErrorInfo",[1060,')) throw regionUnavailable();
         const frame = parseGeminiLine(line);
         if (frame.texts.length || frame.actualModel || frame.images.length || frame.conversation.cid || frame.conversation.rid) yield frame;
         start = newline + 1;
@@ -2837,7 +2857,7 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
         rawLength: stats.rawLength,
       };
     } catch (e) {
-    if (cfg.request_signal?.aborted || e.code === "resource_limit") throw e;
+    if (cfg.request_signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
       if (viaSession) {
         // One more processSession turn after a canned failure, else StreamGenerate.
         viaSession = e.code === "canned_failure" && !sessionRetried;
@@ -2940,7 +2960,7 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
       if (!yielded && (cfg.cookie || viaSession)) throw new Error(`${viaSession ? "processSession" : "authenticated stream"} returned ${resp.status} without usable content`);
       return;
     } catch (e) {
-    if (signal?.aborted || e.code === "resource_limit") throw e;
+    if (signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
       if (viaSession && !yielded) {
         // One more processSession turn after a canned failure, else StreamGenerate.
         viaSession = e.code === "canned_failure" && !sessionRetried;
@@ -5916,7 +5936,10 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
       }
       try {
         const namespace = env.GENERATION_RUNNER;
-        const stub = namespace.get(namespace.newUniqueId());
+        // A location hint moves the runner (and its Google egress) when Gemini
+        // rejects the nearest region (BardErrorInfo 1060).
+        const stub = namespace.get(namespace.newUniqueId(),
+          edgeCfg.generation_location ? { locationHint: edgeCfg.generation_location } : undefined);
         // Pass both streams through without JSON parsing, copying or pumping
         // SSE in this invocation. Never retry a possibly-started generation.
         return await stub.fetch(request, { signal: request.signal });
