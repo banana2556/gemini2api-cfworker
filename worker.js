@@ -23,6 +23,7 @@
  *   GEMINI_ORIGIN        上游源站;部署被 Google 429 限流时,指向干净 IP 的反向代理
  *   UPSTREAM_SOCKET      true/false;true=上游优先用裸 socket(绕开 fetch 的 429)
  *   PROCESS_SESSION      true/false;true=文字生成先走 processSession,失败回退 StreamGenerate
+ *   STREAM_GENERATE_FALLBACK true/false;false=processSession 失败时直接报错,不回退 StreamGenerate
  *   GENERATION_LOCATION  生成用 Durable Object 的 locationHint(如 wnam);出口地区被 Gemini 拒绝(1060)时设定
  *   DEFAULT_MODEL        默认模型名
  *   RETRY_ATTEMPTS / RETRY_DELAY_SEC / REQUEST_TIMEOUT_SEC   整数
@@ -61,6 +62,7 @@ const CONFIG = {
   // true=优先 socket,不可用/失败再回退 fetch;false=只用 fetch。
   UPSTREAM_SOCKET: true,
   PROCESS_SESSION: true,
+  STREAM_GENERATE_FALLBACK: true,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
@@ -867,6 +869,7 @@ function getConfig(env) {
     gemini_origin: String(envOr(env, "GEMINI_ORIGIN", CONFIG.GEMINI_ORIGIN)).replace(/\/$/, ""),
     upstream_socket: parseBool(envOr(env, "UPSTREAM_SOCKET", CONFIG.UPSTREAM_SOCKET), true),
     process_session: parseBool(envOr(env, "PROCESS_SESSION", CONFIG.PROCESS_SESSION), true),
+    stream_generate_fallback: parseBool(envOr(env, "STREAM_GENERATE_FALLBACK", CONFIG.STREAM_GENERATE_FALLBACK), true),
     generation_location: String(envOr(env, "GENERATION_LOCATION", "") || "").trim(),
     default_model: envOr(env, "DEFAULT_MODEL", CONFIG.DEFAULT_MODEL),
     retry_attempts: parseIntDefault(envOr(env, "RETRY_ATTEMPTS", CONFIG.RETRY_ATTEMPTS), 3),
@@ -2867,6 +2870,11 @@ async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRe
         // One more processSession turn after a canned failure or a server close, else StreamGenerate.
         viaSession = e.code === "session_retryable" && !sessionRetried;
         sessionRetried = true;
+        if (!viaSession && !cfg.stream_generate_fallback) {
+          // A 502 lets the ingress retry in a runner at the next location.
+          log(cfg, `processSession failed; StreamGenerate fallback is off: ${e}`);
+          throw e;
+        }
         log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;
         continue;
@@ -2970,6 +2978,11 @@ async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileR
         // One more processSession turn after a canned failure or a server close, else StreamGenerate.
         viaSession = e.code === "session_retryable" && !sessionRetried;
         sessionRetried = true;
+        if (!viaSession && !cfg.stream_generate_fallback) {
+          // A 502 lets the ingress retry in a runner at the next location.
+          log(cfg, `processSession failed; StreamGenerate fallback is off: ${e}`);
+          throw e;
+        }
         log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
         attempt--;
         continue;

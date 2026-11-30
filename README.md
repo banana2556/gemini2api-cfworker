@@ -406,6 +406,7 @@ secret with the same name. Keep `API_KEYS` in Cloudflare Secrets.
 | `GEMINI_ORIGIN` | No | `https://gemini.google.com` | Upstream origin or a clean-IP relay |
 | `UPSTREAM_SOCKET` | No | `true` | Prefer raw TCP before falling back to `fetch` |
 | `PROCESS_SESSION` | No | `true` | Generate text through Gemini Web's processSession; `false` uses only StreamGenerate |
+| `STREAM_GENERATE_FALLBACK` | No | `true` | Retry a failed processSession turn on StreamGenerate; `false` returns the error (and lets `GENERATION_LOCATION` move it) |
 | `GENERATION_LOCATION` | No | `""` | Durable Object location hints tried in turn after a `502` (empty entry = nearest), e.g. `,wnam` |
 | `DEFAULT_MODEL` | No | `""` | Preferred alias; otherwise Flash Standard or guest auto |
 | `RETRY_ATTEMPTS` | No | `3` | Maximum upstream attempts |

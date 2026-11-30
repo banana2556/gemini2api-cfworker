@@ -93,6 +93,23 @@ test('guest generation uses processSession with the page tokens and guest Auto m
   }
 });
 
+test('with STREAM_GENERATE_FALLBACK off a failed processSession is an error, not a StreamGenerate call', async () => {
+  const originalFetch = globalThis.fetch;
+  const mock = upstream({ handshakeStatus: 503 });
+  globalThis.fetch = mock.fetch;
+  api.__setConnect(null);
+  try {
+    const cfg = api.getConfig({ UPSTREAM_SOCKET: 'false', LOG_REQUESTS: 'false', RETRY_ATTEMPTS: '3', STREAM_GENERATE_FALLBACK: 'false' });
+    await assert.rejects(api.generateResult(cfg, 'hi', api.GUEST_MODE, 1, null, null, ''), /handshake returned 503/);
+    await assert.rejects(async () => {
+      for await (const _ of api.generateStream(cfg, 'hi', api.GUEST_MODE, 1, null, null, null, '')) { /* drain */ }
+    }, /handshake returned 503/);
+    assert.equal(mock.calls.streamGenerate, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('processSession drops the StreamGenerate route pair, as the web client does', async () => {
   const originalFetch = globalThis.fetch;
   const mock = upstream();
