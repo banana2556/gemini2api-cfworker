@@ -1613,6 +1613,9 @@ function parseProcessSessionItem(item) {
   }
   const text = pbString(pbPath(inner, 5, 2), 1);
   if (text) frame.texts.push(text);
+  // Where Google places the egress IP (field 6.1, e.g. a city name).
+  const place = pbString(pbPath(inner, 6), 1);
+  if (place) frame.location = place.slice(0, 120);
   const label = pbString(inner, 43);
   if (ACTUAL_MODEL_RE.test(label)) frame.actualModel = label;
   return frame;
@@ -1793,7 +1796,7 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
       if (!frame) continue;
       if (frame.texts.length && !sawText) {
         sawText = true;
-        log(cfg, `processSession first text after ${Date.now() - begun}ms`);
+        log(cfg, `processSession first text after ${Date.now() - begun}ms${frame.location ? ` (Google locates egress in ${frame.location})` : ""}`);
       }
       if (held) {
         held.push(frame);
@@ -5906,6 +5909,8 @@ function isGenerationRequest(method, path) {
     || /^\/v1beta\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/.test(path));
 }
 
+let _runnerColoLogged = false;
+
 export class GenerationRunner {
   constructor(state, env) { this.state = state; this.env = env; }
 
@@ -5913,6 +5918,14 @@ export class GenerationRunner {
     const path = new URL(request.url).pathname;
     if (!isGenerationRequest(request.method, path) && !isImageProxyRequest(request.method, path)) {
       return jsonResponse({ error: { message: "not found" } }, 404);
+    }
+    // Where generation (and its Google egress) really runs, once per isolate,
+    // so GENERATION_LOCATION can be checked against BardErrorInfo 1060.
+    if (!_runnerColoLogged && parseBool(this.env?.LOG_REQUESTS, CONFIG.LOG_REQUESTS)) {
+      _runnerColoLogged = true;
+      this.state.waitUntil?.(fetch("https://www.cloudflare.com/cdn-cgi/trace").then((r) => r.text())
+        .then((t) => console.log(`[gemini-web2api] generation runner colo=${(/colo=(\w+)/.exec(t) || [])[1]} loc=${(/loc=(\w+)/.exec(t) || [])[1]} hint=${this.env?.GENERATION_LOCATION || "none"}`))
+        .catch(() => {}));
     }
     // The internal argument cannot be set by an HTTP header or request body.
     return handleWorkerFetch(request, this.env, this.state, true);
@@ -5938,13 +5951,22 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
       }
       try {
         const namespace = env.GENERATION_RUNNER;
-        // A location hint moves the runner (and its Google egress) when Gemini
-        // rejects the nearest region (BardErrorInfo 1060).
-        const stub = namespace.get(namespace.newUniqueId(),
-          edgeCfg.generation_location ? { locationHint: edgeCfg.generation_location } : undefined);
-        // Pass both streams through without JSON parsing, copying or pumping
-        // SSE in this invocation. Never retry a possibly-started generation.
-        return await stub.fetch(request, { signal: request.signal });
+        // GENERATION_LOCATION lists Durable Object location hints to try in
+        // turn ("" = nearest), e.g. ",wnam". Google refuses some runner egress
+        // IPs (BardErrorInfo 1060, closed sessions; Cloudflare SJC failed while
+        // DFW worked for the same Tokyo caller), so a 502 moves to a new runner
+        // at the next hint. A 200 stream is never retried once it started.
+        const hints = imageProxy ? [""] : edgeCfg.generation_location.split(",").map((hint) => hint.trim());
+        const body = hints.length > 1 ? await request.arrayBuffer() : null;
+        for (let i = 0; ; i++) {
+          const stub = namespace.get(namespace.newUniqueId(), hints[i] ? { locationHint: hints[i] } : undefined);
+          // Pass both streams through without JSON parsing, copying or pumping
+          // SSE in this invocation.
+          const response = await stub.fetch(body ? new Request(request, { body }) : request, { signal: request.signal });
+          if (response.status !== 502 || i === hints.length - 1) return response;
+          log(edgeCfg, `generation runner (${hints[i] || "nearest"}) returned 502; retrying at ${hints[i + 1] || "nearest"}`);
+          try { await response.body?.cancel(); } catch (_) {}
+        }
       } catch (e) {
         log(edgeCfg, `Generation runner unavailable: ${e}`);
         return jsonResponse({ error: {

@@ -406,7 +406,7 @@ secret with the same name. Keep `API_KEYS` in Cloudflare Secrets.
 | `GEMINI_ORIGIN` | No | `https://gemini.google.com` | Upstream origin or a clean-IP relay |
 | `UPSTREAM_SOCKET` | No | `true` | Prefer raw TCP before falling back to `fetch` |
 | `PROCESS_SESSION` | No | `true` | Generate text through Gemini Web's processSession; `false` uses only StreamGenerate |
-| `GENERATION_LOCATION` | No | `""` | Durable Object `locationHint` for generation (e.g. `wnam`) when Google refuses the nearest egress region |
+| `GENERATION_LOCATION` | No | `""` | Durable Object location hints tried in turn after a `502` (empty entry = nearest), e.g. `,wnam` |
 | `DEFAULT_MODEL` | No | `""` | Preferred alias; otherwise Flash Standard or guest auto |
 | `RETRY_ATTEMPTS` | No | `3` | Maximum upstream attempts |
 | `RETRY_DELAY_SEC` | No | `2` | Delay between retries |
@@ -524,7 +524,7 @@ fresh Firefox session and closing that browser session after export.
 | `503 api_keys_required_with_cookie` | Add `API_KEYS`; signed-in sessions are never exposed without protection |
 | Pro requests fall back | Inspect `upstream_model` and `route_status`; verify that the account has Pro access |
 | Cookie refresh reports `reauth_required` | Import the full Cookie header (Chrome splits it into several `cookie:` lines; copy all of them). `__Secure-1PSID` and `__Secure-1PSIDTS` alone now redirect to Google sign-in |
-| `502` with `BardErrorInfo 1060` | Google refuses Gemini for the Cloudflare location serving the caller (seen from NRT/Tokyo while SJC worked); set `GENERATION_LOCATION=wnam` |
+| `502` with `BardErrorInfo 1060` or `closed by the server` | Google refuses some runner egress IPs (a Tokyo caller failed on runners in SJC but not DFW). Set `GENERATION_LOCATION=,wnam` to retry a failed request in a new runner elsewhere; logs show `generation runner colo=…` |
 | Text requests are slow or hang | Logs show `processSession first text after …ms` or `processSession failed; using StreamGenerate`; set `PROCESS_SESSION=false` to bypass processSession |
 
 `GEMINI_BL` is discovered from Gemini's app page during upstream operations.

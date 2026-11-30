@@ -57,6 +57,34 @@ test('ingress rejects invalid keys without allocating a runner or reading the bo
   assert.equal(req.bodyUsed, false);
 });
 
+test('a 502 from the runner moves to a new runner at the next GENERATION_LOCATION hint', async () => {
+  const hints = [];
+  const bodies = [];
+  const statuses = [502, 200];
+  const env = {
+    API_KEYS: 'test-key', LOG_REQUESTS: 'false', GENERATION_LOCATION: ',wnam',
+    GENERATION_RUNNER: {
+      newUniqueId: () => Symbol(),
+      get(_id, options) {
+        hints.push(options?.locationHint ?? 'nearest');
+        return { async fetch(req) {
+          bodies.push(await req.text());
+          return new Response('{}', { status: statuses[hints.length - 1] });
+        } };
+      },
+    },
+  };
+  const response = await worker.fetch(request(paths[0], '{"model":"gemini-auto"}'), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(hints, ['nearest', 'wnam']);
+  assert.deepEqual(bodies, ['{"model":"gemini-auto"}', '{"model":"gemini-auto"}']);
+
+  // The last hint's 502 reaches the client unchanged.
+  hints.length = 0; bodies.length = 0; statuses[1] = 502;
+  assert.equal((await worker.fetch(request(paths[0], '{}'), env)).status, 502);
+  assert.deepEqual(hints, ['nearest', 'wnam']);
+});
+
 test('runner failure returns 503 without retrying or falling back into ingress generation', async t => {
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('must not generate in ingress'); });
