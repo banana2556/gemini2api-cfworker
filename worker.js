@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.3";
+const VERSION = "1.13.4";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -64,7 +64,7 @@ const CONFIG = {
   UPSTREAM_SOCKET: true,
   PROCESS_SESSION: true,
   STREAM_GENERATE_FALLBACK: true,
-  HEDGE_DELAY_MS: 4000,
+  HEDGE_DELAY_MS: 2500,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
@@ -2890,7 +2890,10 @@ async function* laneFrames(cfg, via, turn, info, signal) {
   info.contentType = resp.headers?.get("content-type") ?? null;
   if (!resp.ok) {
     try { await resp.body?.cancel(); } catch (_) {}
-    throw new Error(`StreamGenerate returned ${resp.status}`);
+    // A redirect (Google's "unusual traffic" page) or 429 is about the egress
+    // IP, not the turn: it repeats for as long as this runner is used.
+    const blocked = REDIRECT_STATUSES.has(resp.status) || resp.status === 429;
+    throw Object.assign(new Error(`StreamGenerate returned ${resp.status}`), blocked ? { code: "egress_refused" } : {});
   }
   yield* readGeminiFrames(resp, info, signal);
 }
@@ -2906,7 +2909,8 @@ async function* generationFrames(cfg, turn, signal) {
   const guest = !cfg.cookie;
   let session = processSessionEligible(cfg, turn.fileRefs, turn.extra);
   let stream = !session || cfg.stream_generate_fallback;
-  let budget = cfg.retry_attempts * GUEST_LANES_PER_RETRY;
+  // While another location is left, moving there beats insisting here.
+  let budget = Math.ceil(cfg.retry_attempts * GUEST_LANES_PER_RETRY / (cfg.can_move ? 2 : 1));
   const begun = Date.now();
   let sessionRetried = false, last = "", launched = 0, streamLaunched = 0, failures = 0, refused = false;
   let launchAt = Infinity, winner = null;
@@ -2955,13 +2959,12 @@ async function* generationFrames(cfg, turn, signal) {
       drop(lane);
       if (error.code === "resource_limit") throw error;
       failures++;
-      if (error.code === "region_unavailable") {
-        // StreamGenerate stays refused from this egress. A guest's
-        // processSession may still answer; give it a few tries, then let the
-        // 502 move the turn to the next location.
-        if (guest && session && lane.via === "stream") { stream = false; budget = Math.min(budget, launched + 4); }
-        else refused = true;
-      }
+      if (guest && session && lane.via === "stream" && ["region_unavailable", "egress_refused"].includes(error.code)) {
+        // StreamGenerate stays refused from this egress. processSession may
+        // still answer; give it a few tries, then let the 502 move the turn.
+        stream = false;
+        budget = Math.min(budget, launched + (cfg.can_move ? 2 : 6));
+      } else if (error.code === "region_unavailable") refused = true;
       if (lane.via === "session") {
         if (error.code === "session_retryable" && !sessionRetried) { sessionRetried = true; last = ""; }
         else if (!guest || (stream && error.code !== "session_retryable")) session = false;
@@ -6101,6 +6104,7 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
       cfg = publicGet ? getConfig(env) : await getRequestConfig(env);
       cfg.request_signal = request.signal;
       cfg.worker_origin = url.origin;
+      cfg.can_move = inGenerationRunner && request.headers.has(FAILOVER_HEADER);
     } catch (e) {
       const baseCfg = getConfig(env);
       log(baseCfg, `Cookie store unavailable; refusing fallback credentials: ${e}`);

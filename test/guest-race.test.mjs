@@ -158,3 +158,23 @@ test('a region refusal on StreamGenerate leaves the turn to processSession', asy
   assert.equal(text, 'session answer');
   assert.deepEqual([sessions, streams], [4, 1]);
 });
+
+test('a blocked egress is left after a few attempts while another location remains', async t => {
+  let sessions = 0, streams = 0;
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    if (kind(input) === 'app') return new Response(APP);
+    if (kind(input) === 'stream') { streams++; return new Response(null, { status: 302, headers: { location: 'https://www.google.com/sorry/index' } }); }
+    if (init.body === 'count=0') return new Response('[[0,["c","sid"]]]');
+    if (init.body) return new Response('ok');
+    sessions++;
+    return new Response('15\n[[1,["close"]]]');
+  });
+  const turn = async (extra) => {
+    sessions = streams = 0;
+    const cfg = { ...api.getConfig({ ...env, GEMINI_ORIGIN: 'https://blocked.test' }), ...extra };
+    await assert.rejects(api.generateResult(cfg, 'hi', 1, 1, null, null, api.buildModelSelectHeader('a'.repeat(16), 1)));
+    return [sessions, streams];
+  };
+  assert.deepEqual(await turn({ can_move: true }), [4, 1]);
+  assert.deepEqual(await turn({}), [8, 1]);
+});
