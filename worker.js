@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.4";
+const VERSION = "1.13.5";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -2928,7 +2928,8 @@ async function* generationFrames(cfg, turn, signal) {
     const lane = { via: last, abort, info, frames };
     lane.first = frames.next().then(({ value }) => ({ lane, value }), (error) => ({ lane, error }));
     lanes.add(lane);
-    launchAt = guest && cfg.hedge_delay_ms > 0 && lanes.size < MAX_PARALLEL_LANES && canLaunch() ? Date.now() + cfg.hedge_delay_ms : Infinity;
+    launchAt = guest && cfg.hedge_delay_ms > 0 && (canLaunch() ? lanes.size < MAX_PARALLEL_LANES : cfg.can_move)
+      ? Date.now() + cfg.hedge_delay_ms : Infinity;
   };
   const drop = (lane) => {
     lane.abort.abort();
@@ -2943,7 +2944,12 @@ async function* generationFrames(cfg, turn, signal) {
       const settled = await Promise.race(waits);
       clearTimeout(timer);
       signal?.throwIfAborted();
-      if (!settled) { launch(); continue; }
+      if (!settled) {
+        // Out of attempts and still silent: the next location is faster.
+        if (!canLaunch()) throw new Error("no answer from this location");
+        launch();
+        continue;
+      }
       const { lane, value, error } = settled;
       lanes.delete(lane);
       if (!error) {
@@ -2981,7 +2987,9 @@ async function* generationFrames(cfg, turn, signal) {
       const delay = guest
         ? (failures < 3 ? 0 : Math.min(cfg.retry_delay_sec * 1000, 500, 100 * 2 ** (failures - 3)))
         : (lane.via === "session" ? 0 : cfg.retry_delay_sec * 1000);
-      launchAt = more ? Date.now() + delay : Infinity;
+      if (more) launchAt = Date.now() + delay;
+      else if (!(guest && cfg.can_move)) launchAt = Infinity;
+      else if (launchAt === Infinity) launchAt = Date.now() + (cfg.hedge_delay_ms || 2500);
     }
   } finally {
     for (const lane of lanes) drop(lane);

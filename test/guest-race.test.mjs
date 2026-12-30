@@ -178,3 +178,21 @@ test('a blocked egress is left after a few attempts while another location remai
   assert.deepEqual(await turn({ can_move: true }), [4, 1]);
   assert.deepEqual(await turn({}), [8, 1]);
 });
+
+test('a silent last attempt gives way to the next location but is waited for at the final one', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    if (kind(input) === 'app') return new Response(APP);
+    calls++;
+    return new Response(new ReadableStream({ start(c) {
+      const timer = setTimeout(() => { c.enqueue(new TextEncoder().encode(answer('late'))); c.close(); }, 400);
+      init.signal?.addEventListener('abort', () => { clearTimeout(timer); try { c.error(init.signal.reason); } catch {} });
+    } }));
+  });
+  const cfg = api.getConfig({ ...env, PROCESS_SESSION: 'false', HEDGE_DELAY_MS: '40', RETRY_ATTEMPTS: '1', GEMINI_ORIGIN: 'https://late.test' });
+  const started = Date.now();
+  await assert.rejects(api.generateResult({ ...cfg, can_move: true }, 'hi', api.GUEST_MODE, 1), /no answer from this location/);
+  assert.ok(Date.now() - started < 300);
+  assert.equal(calls, 2);
+  assert.equal((await api.generateResult(cfg, 'hi', api.GUEST_MODE, 1)).text, 'late');
+});
