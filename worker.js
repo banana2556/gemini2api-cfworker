@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.2";
+const VERSION = "1.13.3";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -64,7 +64,7 @@ const CONFIG = {
   UPSTREAM_SOCKET: true,
   PROCESS_SESSION: true,
   STREAM_GENERATE_FALLBACK: true,
-  HEDGE_DELAY_MS: 2500,
+  HEDGE_DELAY_MS: 4000,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
@@ -2905,12 +2905,14 @@ async function* laneFrames(cfg, via, turn, info, signal) {
 async function* generationFrames(cfg, turn, signal) {
   const guest = !cfg.cookie;
   let session = processSessionEligible(cfg, turn.fileRefs, turn.extra);
-  const stream = !session || cfg.stream_generate_fallback;
+  let stream = !session || cfg.stream_generate_fallback;
+  let budget = cfg.retry_attempts * GUEST_LANES_PER_RETRY;
+  const begun = Date.now();
   let sessionRetried = false, last = "", launched = 0, streamLaunched = 0, failures = 0, refused = false;
   let launchAt = Infinity, winner = null;
   const lanes = new Set();
   const canLaunch = () => !refused && (guest
-    ? launched < cfg.retry_attempts * GUEST_LANES_PER_RETRY
+    ? launched < budget
     : session || (stream && streamLaunched < cfg.retry_attempts));
   const launch = () => {
     last = session && !(stream && last === "session") ? "session" : "stream";
@@ -2943,6 +2945,7 @@ async function* generationFrames(cfg, turn, signal) {
       if (!error) {
         winner = lane;
         turn.info = lane.info;
+        log(cfg, `answer via ${lane.via === "session" ? "processSession" : "StreamGenerate"} after ${Date.now() - begun}ms, ${launched} attempts`);
         for (const loser of lanes) drop(loser);
         lanes.clear();
         yield value;
@@ -2952,8 +2955,13 @@ async function* generationFrames(cfg, turn, signal) {
       drop(lane);
       if (error.code === "resource_limit") throw error;
       failures++;
-      // Every further attempt leaves from the same refused region.
-      if (error.code === "region_unavailable") refused = true;
+      if (error.code === "region_unavailable") {
+        // StreamGenerate stays refused from this egress. A guest's
+        // processSession may still answer; give it a few tries, then let the
+        // 502 move the turn to the next location.
+        if (guest && session && lane.via === "stream") { stream = false; budget = Math.min(budget, launched + 4); }
+        else refused = true;
+      }
       if (lane.via === "session") {
         if (error.code === "session_retryable" && !sessionRetried) { sessionRetried = true; last = ""; }
         else if (!guest || (stream && error.code !== "session_retryable")) session = false;

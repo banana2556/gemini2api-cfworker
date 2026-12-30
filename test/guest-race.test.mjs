@@ -139,3 +139,22 @@ test('a stream refused before its first token moves to the next location; later 
   assert.match(await (await post()).text(), /"content":"one"[\s\S]*\[DONE\]/);
   assert.equal(hints.length, 3);
 });
+
+test('a region refusal on StreamGenerate leaves the turn to processSession', async t => {
+  let sessions = 0, streams = 0;
+  const response = []; response[4] = ['rc', ['session answer']];
+  const item = Buffer.from(api.pbEncode([null, [1, null, null, null, null, null, [[1, null, null, [null, null, null, api.pbEncode(response)]]]]])).toString('base64');
+  const chunk = (entries) => { const json = JSON.stringify(entries); return `${json.length}\n${json}`; };
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    if (kind(input) === 'app') return new Response(APP);
+    if (kind(input) === 'stream') { streams++; return new Response(REFUSED.replace('[1007]', '[1060,null]')); }
+    if (init.body === 'count=0') return new Response('[[0,["c","sid"]]]');
+    if (init.body) return new Response('ok');
+    return new Response(chunk([[1, [++sessions < 4 ? 'close' : item]]]));
+  });
+  const cfg = api.getConfig({ ...env, GEMINI_ORIGIN: 'https://region.test' });
+  let text = '';
+  for await (const delta of api.generateStream(cfg, 'hi', 1, 1, null, null, null, api.buildModelSelectHeader('a'.repeat(16), 1))) text += delta;
+  assert.equal(text, 'session answer');
+  assert.deepEqual([sessions, streams], [4, 1]);
+});
