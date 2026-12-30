@@ -24,7 +24,7 @@
  *   UPSTREAM_SOCKET      true/false;true=上游优先用裸 socket(绕开 fetch 的 429)
  *   PROCESS_SESSION      true/false;true=文字生成先走 processSession,失败回退 StreamGenerate
  *   STREAM_GENERATE_FALLBACK true/false;false=processSession 失败时直接报错,不回退 StreamGenerate
- *   HEDGE_DELAY_MS       匿名模式:这么久还没出字就用另一条上游路径同时再发一次,先出字者胜;0=关闭
+ *   HEDGE_DELAY_MS       匿名模式:开始时同时发两次,这么久还没出字再用另一条上游路径补发一次,先出字者胜;0=关闭
  *   GENERATION_LOCATION  生成用 Durable Object 的 locationHint(如 wnam);出口地区被 Gemini 拒绝(1060)时设定
  *   DEFAULT_MODEL        默认模型名
  *   RETRY_ATTEMPTS / RETRY_DELAY_SEC / REQUEST_TIMEOUT_SEC   整数
@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.14.0";
+const VERSION = "1.15.0";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -2969,6 +2969,9 @@ async function* generationFrames(cfg, turn, signal) {
   };
   try {
     launch();
+    // Half of the guest turns Google accepts answer in about 1.5 s, the other
+    // half in 5-8 s, at random. Start with two and keep the faster one.
+    if (guest && session && cfg.hedge_delay_ms > 0 && canLaunch()) { last = ""; launch(); }
     for (;;) {
       const waits = [...lanes].map((lane) => lane.first);
       let timer;
@@ -3002,7 +3005,7 @@ async function* generationFrames(cfg, turn, signal) {
         // StreamGenerate stays refused from this egress. processSession may
         // still answer; give it a few tries, then let the 502 move the turn.
         stream = false;
-        budget = Math.min(budget, launched + (cfg.can_move ? 2 : 6));
+        budget = Math.min(budget, launched + (cfg.can_move ? 3 : 6));
       } else if (error.code === "region_unavailable") refused = true;
       if (lane.via === "session") {
         if (error.code === "session_retryable" && !sessionRetried) { sessionRetried = true; last = ""; }

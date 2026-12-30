@@ -146,7 +146,7 @@ test('a canned failure retries processSession once, then falls back to StreamGen
   try {
     const once = upstream({ replies: ['Sorry, something went wrong. Please try your request again.', 'Hello from session'] });
     globalThis.fetch = once.fetch;
-    const retried = await api.generateResult(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, '');
+    const retried = await api.generateResult({ ...guestConfig(), hedge_delay_ms: 0 }, 'hi', api.GUEST_MODE, 1, null, null, '');
     assert.equal(retried.text, 'Hello from session');
     assert.equal(once.calls.stream, 2);
     assert.equal(once.calls.streamGenerate, 0);
@@ -154,7 +154,7 @@ test('a canned failure retries processSession once, then falls back to StreamGen
     const twice = upstream({ replies: ['I seem to be encountering an error. Can you try again?'] });
     globalThis.fetch = twice.fetch;
     const chunks = [];
-    for await (const delta of api.generateStream(guestConfig(), 'hi', api.GUEST_MODE, 1, null, null, null, '')) chunks.push(delta);
+    for await (const delta of api.generateStream({ ...guestConfig(), hedge_delay_ms: 0 }, 'hi', api.GUEST_MODE, 1, null, null, null, '')) chunks.push(delta);
     assert.equal(chunks.join(''), 'Hello from StreamGenerate');
     assert.equal(twice.calls.stream, 2);
     assert.equal(twice.calls.streamGenerate, 1);

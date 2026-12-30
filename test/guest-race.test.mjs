@@ -175,8 +175,8 @@ test('a blocked egress is left after a few attempts while another location remai
     await assert.rejects(api.generateResult(cfg, 'hi', 1, 1, null, null, api.buildModelSelectHeader('a'.repeat(16), 1)));
     return [sessions, streams];
   };
-  assert.deepEqual(await turn({ can_move: true }), [4, 1]);
-  assert.deepEqual(await turn({}), [8, 1]);
+  assert.deepEqual(await turn({ can_move: true }), [5, 1]);
+  assert.deepEqual(await turn({}), [9, 1]);
 });
 
 test('a silent last attempt gives way to the next location but is waited for at the final one', async t => {
@@ -195,4 +195,29 @@ test('a silent last attempt gives way to the next location but is waited for at 
   assert.ok(Date.now() - started < 300);
   assert.equal(calls, 2);
   assert.equal((await api.generateResult(cfg, 'hi', api.GUEST_MODE, 1)).text, 'late');
+});
+
+test('a guest turn starts with two processSession attempts and keeps the one that answers first', async t => {
+  let sessions = 0;
+  const loser = {};
+  const response = []; response[4] = ['rc', ['fast answer']];
+  const item = Buffer.from(api.pbEncode([null, [1, null, null, null, null, null, [[1, null, null, [null, null, null, api.pbEncode(response)]]]]])).toString('base64');
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    if (kind(input) === 'app') return new Response(APP);
+    if (init.body === 'count=0') return new Response('[[0,["c","sid"]]]');
+    if (init.body) return new Response('ok');
+    if (++sessions === 1) return silent(init, loser);
+    const json = JSON.stringify([[1, [item]]]);
+    return new Response(`${json.length}\n${json}`);
+  });
+  const turn = (extra) => api.generateResult({ ...api.getConfig({ ...env, GEMINI_ORIGIN: 'https://pair.test' }), ...extra }, 'hi', 1, 1, null, null,
+    api.buildModelSelectHeader('a'.repeat(16), 1));
+  const started = Date.now();
+  assert.equal((await turn()).text, 'fast answer');
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(sessions, 2);
+  assert.equal(loser.dropped, true);
+  // Racing off: one attempt at a time.
+  await turn({ hedge_delay_ms: 0 });
+  assert.equal(sessions, 3);
 });

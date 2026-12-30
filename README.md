@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/banana2556/gemini2api-cfworker"><img alt="Version" src="https://img.shields.io/badge/version-v1.14.0-62b6ff"></a>
+  <a href="https://github.com/banana2556/gemini2api-cfworker"><img alt="Version" src="https://img.shields.io/badge/version-v1.15.0-62b6ff"></a>
   <a href="https://workers.cloudflare.com/"><img alt="Cloudflare Workers" src="https://img.shields.io/badge/Cloudflare-Workers-f6821f?logo=cloudflareworkers&logoColor=white"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-f6b95c"></a>
   <a href="https://github.com/banana2556"><img alt="Author banana2556" src="https://img.shields.io/badge/GitHub-%40banana2556-8b949e?logo=github"></a>
@@ -395,8 +395,9 @@ before generation.
 
 Guest turns fail often but quickly: Gemini refuses a large share of anonymous
 requests at random within about 150 ms. The runner therefore replaces a failed
-attempt at once, alternating processSession and StreamGenerate, and races a
-silent one after `HEDGE_DELAY_MS`. Nothing reaches the client until an attempt
+attempt at once, alternating processSession and StreamGenerate. Accepted turns
+answer in either about 1.5 s or 5-8 s, so a guest turn starts with two attempts,
+keeps the faster one, and adds a third after `HEDGE_DELAY_MS`. Nothing reaches the client until an attempt
 produces real text, so answers are never duplicated. Some Cloudflare egress IPs
 are refused outright; with `GENERATION_LOCATION` set, a runner that meets one
 gives up after a few attempts and the turn moves to a new runner, streams
@@ -426,7 +427,7 @@ secret with the same name. Keep `API_KEYS` in Cloudflare Secrets.
 | `UPSTREAM_SOCKET` | No | `true` | Prefer raw TCP before falling back to `fetch` |
 | `PROCESS_SESSION` | No | `true` | Generate text through Gemini Web's processSession; `false` uses only StreamGenerate |
 | `STREAM_GENERATE_FALLBACK` | No | `true` | Retry a failed processSession turn on StreamGenerate; `false` returns the error (and lets `GENERATION_LOCATION` move it) |
-| `HEDGE_DELAY_MS` | No | `2500` | Guest mode: race a turn that is still silent after this long on the other upstream transport; `0` turns racing off |
+| `HEDGE_DELAY_MS` | No | `2500` | Guest mode: a turn starts with two attempts and adds one on the other upstream transport when still silent after this long; `0` turns racing off (fewer upstream requests, slower answers) |
 | `GENERATION_LOCATION` | No | `""` | Durable Object location hints tried in turn after a `502`, `503` or lost runner (empty entry = nearest), e.g. `,enam,wnam` |
 | `DEFAULT_MODEL` | No | `""` | Preferred alias; otherwise Flash Standard or guest auto |
 | `RETRY_ATTEMPTS` | No | `3` | Maximum upstream attempts when signed in; guests get four per unit (12 by default) |
