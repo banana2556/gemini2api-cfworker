@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.5";
+const VERSION = "1.14.0";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -1650,6 +1650,10 @@ function parseProcessSessionItem(item) {
   return frame;
 }
 
+// The server sends a keep-alive every 30 s; longer silence is a dead connection.
+const BACKCHANNEL_IDLE_MS = 40 * 1000;
+const MAX_BACKCHANNEL_RESUMES = 3;
+
 // WebChannel backchannel: "<length>\n<JSON [[aid, [item]], ...]>" chunks.
 async function* webChannelItems(response, signal) {
   const reader = response.body.getReader();
@@ -1658,7 +1662,10 @@ async function* webChannelItems(response, signal) {
   try {
     for (;;) {
       signal?.throwIfAborted();
-      const { done, value } = await reader.read();
+      let timer;
+      const { done, value } = await Promise.race([reader.read(), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("processSession went silent")), BACKCHANNEL_IDLE_MS);
+      })]).finally(() => clearTimeout(timer));
       if (done) return;
       total += value.byteLength;
       if (total > MAX_GENERATION_BYTES) throw resourceLimit("processSession stream exceeds 32 MiB");
@@ -1775,13 +1782,18 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
   const session = `VER=8&gsessionid=${encodeURIComponent(gsessionid)}&SID=${encodeURIComponent(sid)}`;
 
   let aid = 0;
+  const openBackchannel = async () => {
+    const response = await call(`${PROCESS_SESSION_URL}?${session}&RID=rpc&AID=${aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`, {
+      method: "GET",
+      headers: baseHeaders,
+    });
+    if (!response.ok) throw new Error(`processSession stream returned ${response.status}`);
+    return response;
+  };
   try {
     // Like the web client, open the backchannel while the turn is being sent.
-    const [stream] = await Promise.all([
-      call(`${PROCESS_SESSION_URL}?${session}&RID=rpc&AID=0&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`, {
-        method: "GET",
-        headers: baseHeaders,
-      }),
+    let [stream] = await Promise.all([
+      openBackchannel(),
       call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 1}&AID=0&zx=${zx()}&t=1`, {
         method: "POST",
         headers: formHeaders,
@@ -1792,11 +1804,29 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
         if (!sent.ok) throw new Error(`processSession send returned ${sent.status}`);
       }),
     ]);
-    if (!stream.ok) throw new Error(`processSession stream returned ${stream.status}`);
     const started = Date.now();
-    let sawText = false;
-    for await (const [id, item] of webChannelItems(stream, signal)) {
+    let sawText = false, resumes = 0;
+    // A backchannel that breaks off in the middle of an answer is reopened
+    // after the last item received (AID); the server resends the rest.
+    const items = async function* () {
+      for (;;) {
+        let broken = new Error("processSession stream ended before the answer was complete");
+        try {
+          if (stream) yield* webChannelItems(stream, signal);
+        } catch (e) {
+          if (e.code) throw e;
+          broken = e;
+        }
+        signal?.throwIfAborted();
+        if (!sawText || ++resumes > MAX_BACKCHANNEL_RESUMES) throw broken;
+        log(cfg, `processSession resumes after item ${aid}: ${broken}`);
+        stream = await openBackchannel().catch(() => null);
+      }
+    };
+    for await (const [id, item] of items()) {
+      if (id && id <= aid) continue;
       aid = id;
+      resumes = 0;
       if (item === "noop") {
         // Keep-alives arrive every 30 s; after ~a minute without text, let
         // the caller use StreamGenerate.
@@ -2799,6 +2829,7 @@ async function* readGeminiFrames(response, stats = { rawLength: 0, snippet: "" }
         const line = parts.length ? parts.join("") + piece : piece;
         parts = []; lineLength = 0;
         if (line.includes('BardErrorInfo",[1060,')) throw regionUnavailable();
+        if (line.includes('["e",')) stats.ended = true;
         const frame = parseGeminiLine(line);
         if (frame.texts.length || frame.actualModel || frame.images.length || frame.conversation.cid || frame.conversation.rid) yield frame;
         start = newline + 1;
@@ -2884,6 +2915,7 @@ async function* laneFrames(cfg, via, turn, info, signal) {
     body: await buildRequestBody(cfg, turn.prompt, turn.modelId, turn.thinkingLevel, turn.fileRefs, turn.extra, signal),
     timeoutMs: cfg.request_timeout_sec * 1000,
     socket: cfg.upstream_socket,
+    redirect: "manual",
     signal,
   });
   info.status = resp.status;
@@ -2960,6 +2992,7 @@ async function* generationFrames(cfg, turn, signal) {
         lanes.clear();
         yield value;
         yield* lane.frames;
+        if (lane.via === "stream" && !lane.info.ended) log(cfg, "StreamGenerate answer ended without its end marker");
         return;
       }
       drop(lane);
@@ -6085,7 +6118,9 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
         // turn ("" = nearest), e.g. ",wnam". Google refuses some runner egress
         // IPs (BardErrorInfo 1060, closed sessions; Cloudflare SJC failed while
         // DFW worked for the same Tokyo caller), so a 502 moves to a new runner
-        // at the next hint. A stream is only retried before its first token.
+        // at the next hint, and so does a runner that cannot answer at all
+        // (lost object, Cookie store hiccup). A stream is only retried before
+        // its first token.
         const hints = imageProxy ? [""] : edgeCfg.generation_location.split(",").map((hint) => hint.trim());
         const body = hints.length > 1 ? await request.arrayBuffer() : null;
         for (let i = 0; ; i++) {
@@ -6094,10 +6129,17 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
           // SSE in this invocation.
           const attempt = body ? new Request(request, { body }) : request;
           if (body && i < hints.length - 1) attempt.headers.set(FAILOVER_HEADER, "1");
-          const response = await stub.fetch(attempt, { signal: request.signal });
-          if (response.status !== 502 || i === hints.length - 1) return response;
-          log(edgeCfg, `generation runner (${hints[i] || "nearest"}) returned 502; retrying at ${hints[i + 1] || "nearest"}`);
-          try { await response.body?.cancel(); } catch (_) {}
+          let failure;
+          try {
+            const response = await stub.fetch(attempt, { signal: request.signal });
+            if (![502, 503].includes(response.status) || i === hints.length - 1) return response;
+            failure = `returned ${response.status}`;
+            try { await response.body?.cancel(); } catch (_) {}
+          } catch (e) {
+            if (request.signal?.aborted || i === hints.length - 1) throw e;
+            failure = `failed: ${e}`;
+          }
+          log(edgeCfg, `generation runner (${hints[i] || "nearest"}) ${failure}; retrying at ${hints[i + 1] || "nearest"}`);
         }
       } catch (e) {
         log(edgeCfg, `Generation runner unavailable: ${e}`);

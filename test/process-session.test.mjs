@@ -254,3 +254,31 @@ test('processSession is skipped for uploads, the image tool and when disabled', 
   assert.equal(api.processSessionEligible(cfg, null, { 49: 14 }), false);
   assert.equal(api.processSessionEligible({ ...cfg, process_session: false }, null, null), false);
 });
+
+test('an answer whose backchannel breaks off resumes after the last item, without loss or repeats', async (t) => {
+  const mock = upstream();
+  const aids = [];
+  let broken = 0;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = String(input?.url || input);
+    if (!url.includes('RID=rpc')) return mock.fetch(input, init);
+    const aid = Number(new URL(url).searchParams.get('AID'));
+    aids.push(aid);
+    if (broken === 'forever' && aids.length > 1) throw new Error('connection lost');
+    // The server may resend the last item; the end of the answer follows it.
+    if (aid) return new Response(chunk([[2, [sessionItem(1, 'Hello', false)]]]) + chunk([[3, [sessionItem(2, 'Hello again', true)]]]));
+    return new Response(chunk([[1, ['noop']]]) + chunk([[2, [sessionItem(1, 'Hello', false)]]]) + '999\n[[3,');
+  });
+  const run = async () => {
+    const deltas = [];
+    for await (const delta of api.generateStream(guestConfig(), 'hi', 1, 1, null, null, null, api.buildModelSelectHeader('a'.repeat(16), 1))) deltas.push(delta);
+    return deltas;
+  };
+  assert.deepEqual(await run(), ['Hello', ' again']);
+  assert.deepEqual(aids, [0, 2]);
+
+  // An answer that cannot be resumed is an error, never a short success.
+  aids.length = 0; broken = 'forever';
+  await assert.rejects(run(), /ended before the answer was complete/);
+  assert.deepEqual(aids, [0, 2, 2, 2]);
+});

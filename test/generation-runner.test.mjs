@@ -85,6 +85,23 @@ test('a 502 from the runner moves to a new runner at the next GENERATION_LOCATIO
   assert.deepEqual(hints, ['nearest', 'wnam']);
 });
 
+test('a lost runner or a 503 also moves to the next hint, but a cancelled request does not', async () => {
+  let calls = 0;
+  const abort = new AbortController();
+  const outcomes = [() => { throw new Error('Network connection lost'); }, () => new Response('{}', { status: 503 }), () => new Response('{}')];
+  const env = {
+    API_KEYS: 'test-key', LOG_REQUESTS: 'false', GENERATION_LOCATION: ',enam,wnam',
+    GENERATION_RUNNER: { newUniqueId: () => Symbol(), get: () => ({ async fetch() { return outcomes[calls++](); } }) },
+  };
+  assert.equal((await worker.fetch(request(paths[0], '{}'), env)).status, 200);
+  assert.equal(calls, 3);
+
+  calls = 0;
+  outcomes[0] = () => { abort.abort(); throw new Error('aborted'); };
+  await worker.fetch(new Request(request(paths[0], '{}'), { signal: abort.signal }), env);
+  assert.equal(calls, 1);
+});
+
 test('runner failure returns 503 without retrying or falling back into ingress generation', async t => {
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('must not generate in ingress'); });
