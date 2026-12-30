@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.0";
+const VERSION = "1.13.1";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -1162,9 +1162,18 @@ async function clearStoredAuth(env) {
   if (!response.ok) throw new Error(`Cookie store delete failed (${response.status})`);
 }
 
+async function warmGuest(env) {
+  await cookieStoreStub(env).fetch("https://cookie-store.internal/guest/warm", { method: "POST" });
+}
+
 async function getRequestConfig(env) {
   const cfg = getConfig(env);
-  return applyStoredAuth(cfg, await readStoredAuth(env));
+  const stored = await readStoredAuth(env);
+  // Guests report and use the warmed build instead of the configured fallback.
+  if (!stored && _geminiBlMemory.expiresAt > Date.now() && _geminiBlMemory.key === await authCacheKey(cfg)) {
+    applyGeminiBuild(cfg, { gemini_bl: _geminiBlMemory.value, gemini_bl_checked_at: _geminiBlMemory.checkedAt }, "cache");
+  }
+  return applyStoredAuth(cfg, stored);
 }
 
 export class CookieStore {
@@ -4943,6 +4952,8 @@ async function handleCookieDelete(cfg, env) {
   try {
     await clearStoredAuth(env);
     await invalidateModelCatalog(cfg);
+    // Have guest mode ready now instead of at the next Cron run.
+    await warmGuest(env).catch((e) => log(cfg, `guest warm-up failed: ${e}`));
     const anonymous = getConfig(env);
     return privateJsonResponse({
       status: "deleted",
@@ -5728,6 +5739,9 @@ function dashboardResponse(cfg) {
       }
       disarmDelete();
       importAction(btn, function () {
+        // The shown build belonged to the removed account.
+        state.buildRank = -1;
+        state.buildCheckedAt = 0;
         return api("/admin/cookie", { method: "DELETE", headers: headersFor(false) });
       });
     });
@@ -6224,7 +6238,7 @@ export default {
       const cfg = await getRequestConfig(env);
       if (!cookieStoreStub(env)) return;
       if (!cfg.cookie) {
-        await cookieStoreStub(env).fetch("https://cookie-store.internal/guest/warm", { method: "POST" });
+        await warmGuest(env);
         return;
       }
       const response = await handleCookieRefresh(cfg, env, false);

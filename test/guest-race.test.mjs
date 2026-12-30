@@ -107,6 +107,10 @@ test('Cron warms the guest record once per interval and a request then needs no 
     method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
   }));
   assert.equal((await response.json()).choices[0].message.content, 'warm answer');
+  // The console and model list show the warmed build, not the configured fallback.
+  const listed = await (await worker.fetch(new Request('https://worker.test/v1/models?refresh=1'), bound)).json();
+  assert.equal(listed.gemini_bl, 'boq_gemini-web-uiserver_race');
+  assert.equal(listed.gemini_bl_source, 'cache');
   assert.equal(calls.app, 1);
 });
 
