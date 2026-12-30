@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/banana2556/gemini2api-cfworker"><img alt="Version" src="https://img.shields.io/badge/version-v1.13.1-62b6ff"></a>
+  <a href="https://github.com/banana2556/gemini2api-cfworker"><img alt="Version" src="https://img.shields.io/badge/version-v1.13.2-62b6ff"></a>
   <a href="https://workers.cloudflare.com/"><img alt="Cloudflare Workers" src="https://img.shields.io/badge/Cloudflare-Workers-f6821f?logo=cloudflareworkers&logoColor=white"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-f6b95c"></a>
   <a href="https://github.com/banana2556"><img alt="Author banana2556" src="https://img.shields.io/badge/GitHub-%40banana2556-8b949e?logo=github"></a>
@@ -420,7 +420,7 @@ secret with the same name. Keep `API_KEYS` in Cloudflare Secrets.
 | `UPSTREAM_SOCKET` | No | `true` | Prefer raw TCP before falling back to `fetch` |
 | `PROCESS_SESSION` | No | `true` | Generate text through Gemini Web's processSession; `false` uses only StreamGenerate |
 | `STREAM_GENERATE_FALLBACK` | No | `true` | Retry a failed processSession turn on StreamGenerate; `false` returns the error (and lets `GENERATION_LOCATION` move it) |
-| `HEDGE_DELAY_MS` | No | `4000` | Guest mode: race a turn that is still silent after this long on the other upstream transport; `0` turns racing off |
+| `HEDGE_DELAY_MS` | No | `2500` | Guest mode: race a turn that is still silent after this long on the other upstream transport; `0` turns racing off |
 | `GENERATION_LOCATION` | No | `""` | Durable Object location hints tried in turn after a `502` (empty entry = nearest), e.g. `,wnam` |
 | `DEFAULT_MODEL` | No | `""` | Preferred alias; otherwise Flash Standard or guest auto |
 | `RETRY_ATTEMPTS` | No | `3` | Maximum upstream attempts when signed in; guests get four per unit (12 by default) |

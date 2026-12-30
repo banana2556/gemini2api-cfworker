@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.13.1";
+const VERSION = "1.13.2";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -64,7 +64,7 @@ const CONFIG = {
   UPSTREAM_SOCKET: true,
   PROCESS_SESSION: true,
   STREAM_GENERATE_FALLBACK: true,
-  HEDGE_DELAY_MS: 4000,
+  HEDGE_DELAY_MS: 2500,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
