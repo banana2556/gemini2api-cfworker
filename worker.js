@@ -1518,7 +1518,7 @@ async function buildHeaders(cfg, modelHeader) {
     "Referer": `https://gemini.google.com${accountPrefix(cfg)}/app`,
     "Accept-Language": "en-US,en;q=0.9",
     "X-Same-Domain": "1",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "User-Agent": _UA,
   };
   applyAccountHeaders(headers, cfg);
   const scopedCookie = requestCookieHeader(cfg, getUrl(cfg));
@@ -2114,7 +2114,7 @@ async function fetchAppPage(cfg, headers, timeoutMs = 30000, maxRedirects = MAX_
 // 生成会被后端以 BardErrorInfo[1100] 拒绝(权限门)。无 cookie 时不上传,
 // 改为在 prompt 里追加一句提示,降级为纯文本。详见 test/live-image.mjs。
 
-const _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+const _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies";
 const ROTATE_COOKIES_BODY = '[000,"-0000000000000000000"]';
 let _pageTokens = { key: "", tokens: null, ts: 0 };
