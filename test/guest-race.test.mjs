@@ -221,3 +221,21 @@ test('a guest turn starts with two processSession attempts and keeps the one tha
   await turn({ hedge_delay_ms: 0 });
   assert.equal(sessions, 3);
 });
+
+test('a guest turn whose first attempts all hang keeps adding attempts, and still takes a late answer', async t => {
+  let calls = 0, lateAt = Infinity;
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    if (kind(input) === 'app') return new Response(APP);
+    const call = ++calls;
+    if (call === 5) return new Response(answer('fifth'));
+    if (call > 1 || lateAt === Infinity) return silent(init, {});
+    return new Response(new ReadableStream({ start(c) {
+      setTimeout(() => { try { c.enqueue(new TextEncoder().encode(answer('late'))); c.close(); } catch {} }, lateAt);
+    } }));
+  });
+  const cfg = () => api.getConfig({ ...env, PROCESS_SESSION: 'false', HEDGE_DELAY_MS: '20', GEMINI_ORIGIN: 'https://hang.test' });
+  assert.equal(await drain(cfg()), 'fifth');
+  assert.equal(calls, 5);
+  calls = 0; lateAt = 130; // after the fourth attempt, before the fifth
+  assert.equal(await drain(cfg()), 'late');
+});

@@ -37,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.15.0";
+const VERSION = "1.15.1";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -2875,7 +2875,7 @@ async function buildRequestBody(cfg, prompt, modelId, thinkingLevel, fileRefs, e
 // turns within 150 ms (BardErrorInfo 1007), processSession closes about a
 // third as fast, and either one sometimes stays silent for a minute. The
 // failures are per request, so another attempt at once usually succeeds.
-const MAX_PARALLEL_LANES = 3;
+const RACING_LANES = 3;
 const GUEST_LANES_PER_RETRY = 4;
 
 function emptyUpstream() {
@@ -2960,8 +2960,10 @@ async function* generationFrames(cfg, turn, signal) {
     const lane = { via: last, abort, info, frames };
     lane.first = frames.next().then(({ value }) => ({ lane, value }), (error) => ({ lane, error }));
     lanes.add(lane);
-    launchAt = guest && cfg.hedge_delay_ms > 0 && (canLaunch() ? lanes.size < MAX_PARALLEL_LANES : cfg.can_move)
-      ? Date.now() + cfg.hedge_delay_ms : Infinity;
+    // With enough attempts running, add further ones slowly; keep the old ones,
+    // which may only be thinking.
+    launchAt = guest && cfg.hedge_delay_ms > 0 && (canLaunch() || cfg.can_move)
+      ? Date.now() + cfg.hedge_delay_ms * (canLaunch() && lanes.size >= RACING_LANES ? 3 : 1) : Infinity;
   };
   const drop = (lane) => {
     lane.abort.abort();
