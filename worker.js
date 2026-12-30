@@ -24,6 +24,7 @@
  *   UPSTREAM_SOCKET      true/false;true=上游优先用裸 socket(绕开 fetch 的 429)
  *   PROCESS_SESSION      true/false;true=文字生成先走 processSession,失败回退 StreamGenerate
  *   STREAM_GENERATE_FALLBACK true/false;false=processSession 失败时直接报错,不回退 StreamGenerate
+ *   HEDGE_DELAY_MS       匿名模式:这么久还没出字就用另一条上游路径同时再发一次,先出字者胜;0=关闭
  *   GENERATION_LOCATION  生成用 Durable Object 的 locationHint(如 wnam);出口地区被 Gemini 拒绝(1060)时设定
  *   DEFAULT_MODEL        默认模型名
  *   RETRY_ATTEMPTS / RETRY_DELAY_SEC / REQUEST_TIMEOUT_SEC   整数
@@ -36,7 +37,7 @@
  * 否则上游会回退到其他模型。
  */
 
-const VERSION = "1.12.0";
+const VERSION = "1.13.0";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  CONFIG —— 改这些值,然后直接部署本文件。
@@ -63,6 +64,7 @@ const CONFIG = {
   UPSTREAM_SOCKET: true,
   PROCESS_SESSION: true,
   STREAM_GENERATE_FALLBACK: true,
+  HEDGE_DELAY_MS: 4000,
 
   // 留空时自动选择 GetUserStatus 当前回传的 Flash 标准模型。
   DEFAULT_MODEL: "",
@@ -870,6 +872,7 @@ function getConfig(env) {
     upstream_socket: parseBool(envOr(env, "UPSTREAM_SOCKET", CONFIG.UPSTREAM_SOCKET), true),
     process_session: parseBool(envOr(env, "PROCESS_SESSION", CONFIG.PROCESS_SESSION), true),
     stream_generate_fallback: parseBool(envOr(env, "STREAM_GENERATE_FALLBACK", CONFIG.STREAM_GENERATE_FALLBACK), true),
+    hedge_delay_ms: parseIntDefault(envOr(env, "HEDGE_DELAY_MS", CONFIG.HEDGE_DELAY_MS), CONFIG.HEDGE_DELAY_MS),
     generation_location: String(envOr(env, "GENERATION_LOCATION", "") || "").trim(),
     default_model: envOr(env, "DEFAULT_MODEL", CONFIG.DEFAULT_MODEL),
     retry_attempts: parseIntDefault(envOr(env, "RETRY_ATTEMPTS", CONFIG.RETRY_ATTEMPTS), 3),
@@ -1020,7 +1023,11 @@ async function readStoredAuth(env) {
   const stub = cookieStoreStub(env);
   if (!stub) return null;
   const response = await stub.fetch("https://cookie-store.internal/auth");
-  if (response.status === 404) return null;
+  if (response.status === 404) {
+    // No login stored: the body carries the pre-warmed guest record, if any.
+    seedGuest((await response.json().catch(() => null))?.guest);
+    return null;
+  }
   if (!response.ok) throw new Error(`Cookie store read failed (${response.status})`);
   return response.json();
 }
@@ -1161,7 +1168,7 @@ async function getRequestConfig(env) {
 }
 
 export class CookieStore {
-  constructor(state) { this.state = state; }
+  constructor(state, env) { this.state = state; this.env = env; }
 
   async fetch(request) {
     const url = new URL(request.url);
@@ -1169,7 +1176,16 @@ export class CookieStore {
       const auth = await this.state.storage.get("auth");
       return auth
         ? new Response(JSON.stringify(auth), { headers: { "Content-Type": "application/json" } })
-        : new Response(null, { status: 404 });
+        : new Response(JSON.stringify({ guest: await this.state.storage.get("guest") }), { status: 404 });
+    }
+    // Runs here rather than in the Cron invocation: parsing the 800 KB app
+    // page does not fit the Free plan's 10 ms CPU budget.
+    if (request.method === "POST" && url.pathname === "/guest/warm") {
+      const guest = await this.state.storage.get("guest");
+      if (!guest || Date.now() - guest.ts >= GUEST_WARM_INTERVAL_MS) {
+        await this.state.storage.put("guest", await fetchGuestRecord(getConfig(this.env)));
+      }
+      return new Response(null, { status: 204 });
     }
     if (request.method === "PUT") {
       const auth = await request.json();
@@ -1252,10 +1268,6 @@ function log(cfg, msg) {
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function timeoutSignal(ms) {
@@ -1521,7 +1533,7 @@ const PROCESS_SESSION_URL = "https://geminiweb-pa.clients6.google.com/v1/process
 // Gemini sometimes answers with a canned failure instead of an error status.
 // processSession did so in about 1 of 4 turns on 2026-11-26 (StreamGenerate
 // less often), with no structural marker, so match the text.
-const CANNED_FAILURE_RE = /^(?:Sorry, something went wrong|I seem to be encountering an error|I encountered an error|I'm having a hard time fulfilling)/i;
+const CANNED_FAILURES = ["sorry, something went wrong", "i seem to be encountering an error", "i encountered an error", "i'm having a hard time fulfilling"];
 let _guestSessionModel = { header: null, ts: 0 };
 
 // A packed repeated scalar (jspb [4,5,6,8]) rather than a nested message.
@@ -1534,25 +1546,30 @@ function pbVarint(value, out) {
 
 // jspb array -> protobuf: element i is field i + 1; arrays are messages.
 function pbEncode(fields) {
-  const out = [];
+  const chunks = [];
   fields.forEach((value, i) => {
     if (value === null || value === undefined) return;
     const field = i + 1;
+    const head = [];
+    chunks.push(head);
     if (typeof value === "number" || typeof value === "boolean") {
-      pbVarint(field << 3, out);
-      pbVarint(Number(value), out);
+      pbVarint(field << 3, head);
+      pbVarint(Number(value), head);
       return;
     }
     let bytes;
     if (typeof value === "string") bytes = new TextEncoder().encode(value);
     else if (value instanceof Uint8Array) bytes = value;
-    else if (value instanceof PbPacked) { const packed = []; for (const v of value.values) pbVarint(v, packed); bytes = packed; }
+    else if (value instanceof PbPacked) { bytes = []; for (const v of value.values) pbVarint(v, bytes); }
     else bytes = pbEncode(value);
-    pbVarint((field << 3) | 2, out);
-    pbVarint(bytes.length, out);
-    for (const b of bytes) out.push(b);
+    pbVarint((field << 3) | 2, head);
+    pbVarint(bytes.length, head);
+    chunks.push(bytes);
   });
-  return Uint8Array.from(out);
+  const out = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+  return out;
 }
 
 // First value of each field: number (varint) or Uint8Array (length-delimited).
@@ -1735,7 +1752,7 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
     const headers = { ...init.headers };
     const cookie = requestCookieHeader(cfg, url);
     if (cookie) headers.Cookie = cookie;
-    return httpFetch(url, { ...init, headers, timeoutMs: cfg.request_timeout_sec * 1000, socket: cfg.upstream_socket, signal });
+    return httpFetch(url, { timeoutMs: cfg.request_timeout_sec * 1000, socket: cfg.upstream_socket, signal, ...init, headers });
   };
   const zx = () => Math.random().toString(36).slice(2, 14);
   const rid = 10000 + Math.floor(Math.random() * 80000);
@@ -1748,40 +1765,32 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
   if (!handshake.ok || !sid) throw new Error(`processSession handshake returned ${handshake.status}`);
   const session = `VER=8&gsessionid=${encodeURIComponent(gsessionid)}&SID=${encodeURIComponent(sid)}`;
 
-  const sent = await call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 1}&AID=0&zx=${zx()}&t=1`, {
-    method: "POST",
-    headers: formHeaders,
-    body: `count=2&ofs=0&req0___data__=${encodeURIComponent(encodeImageBase64(request))}`
-      + `&req1___data__=${encodeURIComponent(encodeImageBase64(message))}`,
-  });
-  await readLimitedText(sent, 65536, 502, signal);
-  if (!sent.ok) throw new Error(`processSession send returned ${sent.status}`);
-
   let aid = 0;
   try {
-    const stream = await call(`${PROCESS_SESSION_URL}?${session}&RID=rpc&AID=0&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`, {
-      method: "GET",
-      headers: baseHeaders,
-    });
+    // Like the web client, open the backchannel while the turn is being sent.
+    const [stream] = await Promise.all([
+      call(`${PROCESS_SESSION_URL}?${session}&RID=rpc&AID=0&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`, {
+        method: "GET",
+        headers: baseHeaders,
+      }),
+      call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 1}&AID=0&zx=${zx()}&t=1`, {
+        method: "POST",
+        headers: formHeaders,
+        body: `count=2&ofs=0&req0___data__=${encodeURIComponent(encodeImageBase64(request))}`
+          + `&req1___data__=${encodeURIComponent(encodeImageBase64(message))}`,
+      }).then(async (sent) => {
+        await readLimitedText(sent, 65536, 502, signal);
+        if (!sent.ok) throw new Error(`processSession send returned ${sent.status}`);
+      }),
+    ]);
     if (!stream.ok) throw new Error(`processSession stream returned ${stream.status}`);
     const started = Date.now();
     let sawText = false;
-    // Hold frames until the answer is clearly not a canned failure.
-    let held = [];
-    const release = () => {
-      const text = (held.findLast((f) => f.texts.length)?.texts.at(-1) || "").trim();
-      if (CANNED_FAILURE_RE.test(text)) {
-        throw Object.assign(new Error(`processSession canned failure: ${text.slice(0, 80)}`), { code: "session_retryable" });
-      }
-      const frames = held;
-      held = null;
-      return frames;
-    };
     for await (const [id, item] of webChannelItems(stream, signal)) {
       aid = id;
       if (item === "noop") {
         // Keep-alives arrive every 30 s; after ~a minute without text, let
-        // the caller fall back to StreamGenerate.
+        // the caller use StreamGenerate.
         if (!sawText && Date.now() - started > 55000) throw new Error("processSession produced no text within 55 s");
         continue;
       }
@@ -1801,26 +1810,19 @@ async function* processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra,
         sawText = true;
         log(cfg, `processSession first text after ${Date.now() - begun}ms${frame.location ? ` (Google locates egress in ${frame.location})` : ""}`);
       }
-      if (held) {
-        held.push(frame);
-        if (!frame.done && (frame.texts.at(-1) || "").length < 200) continue;
-        yield* release();
-      } else {
-        yield frame;
-      }
+      yield frame;
       if (frame.done) return;
     }
-    if (held) yield* release();
   } finally {
-    // Close the turn the way the web client does; best effort.
-    try {
-      const closed = await call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 2}&AID=${aid}&zx=${zx()}&t=1`, {
-        method: "POST",
-        headers: formHeaders,
-        body: `count=1&ofs=2&req0___data__=${encodeURIComponent(encodeImageBase64(pbEncode([null, null, null, [1]])))}`,
-      });
-      await closed.body?.cancel?.();
-    } catch (_) {}
+    // Close the turn the way the web client does; best effort, also for a turn
+    // that lost the race (its own signal is aborted), and never waited for.
+    void call(`${PROCESS_SESSION_URL}?${session}&RID=${rid + 2}&AID=${aid}&zx=${zx()}&t=1`, {
+      method: "POST",
+      headers: formHeaders,
+      body: `count=1&ofs=2&req0___data__=${encodeURIComponent(encodeImageBase64(pbEncode([null, null, null, [1]])))}`,
+      timeoutMs: 5000,
+      signal: undefined,
+    }).then((closed) => closed.body?.cancel?.()).catch(() => {});
   }
 }
 
@@ -2231,6 +2233,8 @@ async function refreshGeminiBl(cfg, signal) {
       const expiresAt = Date.now() + GEMINI_BL_CACHE_TTL_SEC * 1000;
       const record = { bl, expiresAt, checkedAt };
       _geminiBlMemory = { key, value: bl, expiresAt, checkedAt };
+      // The same page carries the tokens; do not load it a second time.
+      _pageTokens = { key, tokens: { ...(cfg.xsrf_token ? { at: cfg.xsrf_token } : {}), ...extractPageTokens(page.html) }, ts: Date.now() };
       if (cache) {
         try {
           await cache.put(cacheKey, new Response(JSON.stringify(record), {
@@ -2412,6 +2416,29 @@ async function fetchModelCatalog(cfg, key) {
     throw new Error("GetUserStatus rejected the stored Cookie; re-import is required");
   }
   return buildModelCatalog(statusPayload, appHtml);
+}
+
+// Everything a guest turn needs before its first upstream byte: the build,
+// processSession page tokens and the Auto model header. CookieStore keeps it
+// warm (page tokens are reused for 10 minutes), so a cold runner starts at once.
+const GUEST_WARM_INTERVAL_MS = 5 * 60 * 1000;
+
+async function fetchGuestRecord(cfg) {
+  const page = await fetchAppPage(cfg, await buildAppPageHeaders(cfg, ""), 10000);
+  const tokens = extractPageTokens(page.html);
+  if (!page.response.ok || !tokens.bl) throw new Error(`guest app page returned ${page.response.status} without a build`);
+  cfg.gemini_bl = tokens.bl;
+  _guestSessionModel = { header: null, ts: 0 };
+  const header = await processSessionModelHeader(cfg, "").catch((e) => { log(cfg, `guest model lookup failed: ${e}`); return null; });
+  return { key: await authCacheKey(cfg), ts: Date.now(), tokens, header };
+}
+
+function seedGuest(record) {
+  if (!record?.tokens?.bl || (_pageTokens.key === record.key && _pageTokens.ts >= record.ts)) return;
+  const { key, ts, tokens, header } = record;
+  _pageTokens = { key, tokens, ts };
+  _geminiBlMemory = { key, value: tokens.bl, expiresAt: ts + GEMINI_BL_CACHE_TTL_SEC * 1000, checkedAt: new Date(ts).toISOString() };
+  if (header) _guestSessionModel = { header, ts };
 }
 
 async function getModelCatalog(cfg, force = false) {
@@ -2803,95 +2830,190 @@ async function buildRequestBody(cfg, prompt, modelId, thinkingLevel, fileRefs, e
   return body;
 }
 
+// ─── 生成引擎 ────────────────────────────────────────────────────────────────
+// Observed 2026-12-30 as a guest: StreamGenerate refuses about half of all
+// turns within 150 ms (BardErrorInfo 1007), processSession closes about a
+// third as fast, and either one sometimes stays silent for a minute. The
+// failures are per request, so another attempt at once usually succeeds.
+const MAX_PARALLEL_LANES = 3;
+const GUEST_LANES_PER_RETRY = 4;
+
+function emptyUpstream() {
+  return Object.assign(new Error(EMPTY_UPSTREAM_ERROR), { code: "empty_upstream" });
+}
+
+// Hold frames back until they carry a real answer, so an attempt that is
+// refused, empty or a canned failure can be replaced unseen.
+async function* usableFrames(frames) {
+  let held = [];
+  for await (const frame of frames) {
+    if (!held) { yield frame; continue; }
+    held.push(frame);
+    const text = (frame.texts.at(-1) || "").trimStart().toLowerCase();
+    if (CANNED_FAILURES.some((canned) => text.startsWith(canned))) {
+      throw Object.assign(new Error(`upstream canned failure: ${text.slice(0, 80)}`), { code: "session_retryable" });
+    }
+    // Text that may still grow into a canned failure ("", "Sorry") waits.
+    if (frame.images.length || !CANNED_FAILURES.some((canned) => canned.startsWith(text))) {
+      yield* held;
+      held = null;
+    }
+  }
+  if (!held) return;
+  if (!held.some((frame) => frame.texts.some((text) => text.trim()))) throw emptyUpstream();
+  yield* held;
+}
+
+async function* laneFrames(cfg, via, turn, info, signal) {
+  if (via === "session") {
+    yield* processSessionFrames(cfg, turn.prompt, turn.modelId, turn.thinkingLevel, turn.extra, turn.modelHeader, signal);
+    return;
+  }
+  const resp = await httpFetch(getUrl(cfg), {
+    method: "POST",
+    headers: await buildHeaders(cfg, turn.modelHeader),
+    body: await buildRequestBody(cfg, turn.prompt, turn.modelId, turn.thinkingLevel, turn.fileRefs, turn.extra, signal),
+    timeoutMs: cfg.request_timeout_sec * 1000,
+    socket: cfg.upstream_socket,
+    signal,
+  });
+  info.status = resp.status;
+  info.contentType = resp.headers?.get("content-type") ?? null;
+  if (!resp.ok) {
+    try { await resp.body?.cancel(); } catch (_) {}
+    throw new Error(`StreamGenerate returned ${resp.status}`);
+  }
+  yield* readGeminiFrames(resp, info, signal);
+}
+
+/**
+ * Frames of the first attempt that produces a usable answer.
+ * Guests: a failed attempt is replaced at once, alternating processSession and
+ * StreamGenerate, and a silent one is raced by the other transport after
+ * HEDGE_DELAY_MS. Signed-in turns stay sequential, because every attempt
+ * spends account quota: processSession (twice at most), then StreamGenerate.
+ */
+async function* generationFrames(cfg, turn, signal) {
+  const guest = !cfg.cookie;
+  let session = processSessionEligible(cfg, turn.fileRefs, turn.extra);
+  const stream = !session || cfg.stream_generate_fallback;
+  let sessionRetried = false, last = "", launched = 0, streamLaunched = 0, failures = 0, refused = false;
+  let launchAt = Infinity, winner = null;
+  const lanes = new Set();
+  const canLaunch = () => !refused && (guest
+    ? launched < cfg.retry_attempts * GUEST_LANES_PER_RETRY
+    : session || (stream && streamLaunched < cfg.retry_attempts));
+  const launch = () => {
+    last = session && !(stream && last === "session") ? "session" : "stream";
+    launched++;
+    if (last === "stream") streamLaunched++;
+    const abort = new AbortController();
+    const info = { status: 200, contentType: null, rawLength: 0, snippet: "" };
+    const frames = usableFrames(laneFrames(cfg, last, turn, info, signal ? AbortSignal.any([signal, abort.signal]) : abort.signal));
+    const lane = { via: last, abort, info, frames };
+    lane.first = frames.next().then(({ value }) => ({ lane, value }), (error) => ({ lane, error }));
+    lanes.add(lane);
+    launchAt = guest && cfg.hedge_delay_ms > 0 && lanes.size < MAX_PARALLEL_LANES && canLaunch() ? Date.now() + cfg.hedge_delay_ms : Infinity;
+  };
+  const drop = (lane) => {
+    lane.abort.abort();
+    void lane.frames.return().catch(() => {});
+  };
+  try {
+    launch();
+    for (;;) {
+      const waits = [...lanes].map((lane) => lane.first);
+      let timer;
+      if (launchAt < Infinity) waits.push(new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, launchAt - Date.now())); }));
+      const settled = await Promise.race(waits);
+      clearTimeout(timer);
+      signal?.throwIfAborted();
+      if (!settled) { launch(); continue; }
+      const { lane, value, error } = settled;
+      lanes.delete(lane);
+      if (!error) {
+        winner = lane;
+        turn.info = lane.info;
+        for (const loser of lanes) drop(loser);
+        lanes.clear();
+        yield value;
+        yield* lane.frames;
+        return;
+      }
+      drop(lane);
+      if (error.code === "resource_limit") throw error;
+      failures++;
+      // Every further attempt leaves from the same refused region.
+      if (error.code === "region_unavailable") refused = true;
+      if (lane.via === "session") {
+        if (error.code === "session_retryable" && !sessionRetried) { sessionRetried = true; last = ""; }
+        else if (!guest || (stream && error.code !== "session_retryable")) session = false;
+      }
+      const more = canLaunch();
+      log(cfg, `${lane.via === "session" ? "processSession" : "StreamGenerate"} attempt ${failures} failed: ${error}`
+        + `${error.code === "empty_upstream" && lane.info.snippet ? ` snippet=${JSON.stringify(lane.info.snippet)}` : ""}`);
+      if (!more && !lanes.size) {
+        turn.info = lane.info;
+        // With the fallback off, a 502 moves the turn to the next location.
+        if (!stream) error.no_guest_fallback = true;
+        throw error;
+      }
+      const delay = guest
+        ? (failures < 3 ? 0 : Math.min(cfg.retry_delay_sec * 1000, 500, 100 * 2 ** (failures - 3)))
+        : (lane.via === "session" ? 0 : cfg.retry_delay_sec * 1000);
+      launchAt = more ? Date.now() + delay : Infinity;
+    }
+  } finally {
+    for (const lane of lanes) drop(lane);
+    if (winner) await winner.frames.return();
+  }
+}
+
+// Errors no other attempt or account mode can fix.
+function finalFailure(e, signal) {
+  return signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable";
+}
+
 /** 非流式生成(带重试)。返回最终的响应文本。 */
 async function generateResult(cfg, prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader) {
-  let body, url, headers;
+  const signal = cfg.request_signal;
+  let turn;
   try {
-    await refreshGeminiBl(cfg, cfg.request_signal);
-    body = await buildRequestBody(cfg, prompt, modelId, thinkingLevel, fileRefs, extra, cfg.request_signal);
-    url = getUrl(cfg);
-    headers = await buildHeaders(cfg, modelHeader);
+    await refreshGeminiBl(cfg, signal);
+    for (let round = 1; ; round++) {
+      turn = { prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader };
+      let lastText = "", actualModel = "", answering = false;
+      const images = new Map();
+      const conversation = {};
+      try {
+        for await (const frame of generationFrames(cfg, turn, signal)) {
+          answering = true;
+          Object.assign(conversation, frame.conversation);
+          collectGeneratedImages(images, frame.images);
+          if (frame.actualModel) actualModel = frame.actualModel;
+          for (const text of frame.texts) if (text.length > lastText.length) lastText = text;
+        }
+        const { status, contentType, rawLength } = turn.info;
+        return { text: cleanText(lastText), images: finishGeneratedImages(images, conversation), actualModel, status, contentType, rawLength };
+      } catch (e) {
+        // An answer that broke off halfway starts over; nothing was sent yet.
+        if (!answering || finalFailure(e, signal) || round >= cfg.retry_attempts) throw e;
+        log(cfg, `answer broke off; starting over: ${e}`);
+      }
+    }
   } catch (e) {
-    if (cfg.request_signal?.aborted || e.code === "resource_limit") throw e;
-    if (cfg.cookie && !cfg.image_generation_only) {
-      const reason = String((e && e.message) || e || "authenticated request setup failed");
-      log(cfg, `authenticated request setup failed; falling back to guest: ${reason}`);
+    if (finalFailure(e, signal)) throw e;
+    if (cfg.cookie && !cfg.image_generation_only && !e.no_guest_fallback) {
+      const reason = String(e?.message || e);
+      log(cfg, `authenticated generation failed; falling back to guest: ${reason}`);
       return await generateResult(switchToGuest({ ...cfg }, reason), prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader);
+    }
+    if (!cfg.cookie && e.code === "empty_upstream") {
+      const { status, contentType, rawLength } = turn.info;
+      return { text: "", images: [], actualModel: "", status, contentType, rawLength };
     }
     throw e;
   }
-  let lastErr;
-  // processSession first; any failure before text falls back to StreamGenerate
-  // without using up a retry.
-  let viaSession = processSessionEligible(cfg, fileRefs, extra);
-  let sessionRetried = false;
-  for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
-    try {
-      const resp = viaSession ? { ok: true, status: 200, headers: new Headers() } : await httpFetch(url, {
-        method: "POST",
-        headers,
-        body,
-        timeoutMs: cfg.request_timeout_sec * 1000,
-        socket: cfg.upstream_socket,
-        signal: cfg.request_signal,
-      });
-      const stats = { rawLength: 0, snippet: "" };
-      let lastText = "", actualModel = "";
-      const images = new Map();
-      const conversation = {};
-      const frames = viaSession
-        ? processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra, modelHeader, cfg.request_signal)
-        : readGeminiFrames(resp, stats);
-      for await (const frame of frames) {
-        Object.assign(conversation, frame.conversation);
-        collectGeneratedImages(images, frame.images);
-        if (frame.actualModel) actualModel = frame.actualModel;
-        for (const text of frame.texts) if (text.length > lastText.length) lastText = text;
-      }
-      const text = cleanText(lastText);
-      if (viaSession && !text && !images.size) throw new Error("processSession returned no text");
-      if (!resp.ok || (!text && !images.size)) {
-        log(cfg, `upstream status=${resp.status} rawLen=${stats.rawLength} parsedLen=${text.length} snippet=${JSON.stringify(stats.snippet)}`);
-      }
-      if (cfg.cookie && (!resp.ok || (!text && !actualModel && !images.size))) {
-        throw new Error(`authenticated upstream returned ${resp.status} without usable content`);
-      }
-      return {
-        text,
-        images: finishGeneratedImages(images, conversation),
-        actualModel,
-        status: resp.status,
-        contentType: resp.headers.get("content-type"),
-        rawLength: stats.rawLength,
-      };
-    } catch (e) {
-    if (cfg.request_signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
-      if (viaSession) {
-        // One more processSession turn after a canned failure or a server close, else StreamGenerate.
-        viaSession = e.code === "session_retryable" && !sessionRetried;
-        sessionRetried = true;
-        if (!viaSession && !cfg.stream_generate_fallback) {
-          // A 502 lets the ingress retry in a runner at the next location.
-          log(cfg, `processSession failed; StreamGenerate fallback is off: ${e}`);
-          throw e;
-        }
-        log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
-        attempt--;
-        continue;
-      }
-      lastErr = e;
-      if (attempt < cfg.retry_attempts - 1) {
-        log(cfg, `Retry ${attempt + 1}/${cfg.retry_attempts}: ${e}`);
-        await sleep(cfg.retry_delay_sec * 1000);
-      }
-    }
-  }
-  if (cfg.cookie && !cfg.image_generation_only) {
-    const reason = String((lastErr && lastErr.message) || lastErr || "authenticated upstream failed");
-    log(cfg, `authenticated generation failed; falling back to guest: ${reason}`);
-    return await generateResult(switchToGuest({ ...cfg }, reason), prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader);
-  }
-  throw lastErr;
 }
 
 async function generate(cfg, prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader) {
@@ -2904,112 +3026,48 @@ async function generate(cfg, prompt, modelId, thinkingLevel, extra, fileRefs, mo
  */
 async function* generateStream(cfg, prompt, modelId, thinkingLevel, extra, fileRefs, onRoute, modelHeader, signal, onImages) {
   signal?.throwIfAborted();
-  let body, url, headers;
+  let yielded = false;
   try {
     await refreshGeminiBl(cfg, signal);
     signal?.throwIfAborted();
-    body = await buildRequestBody(cfg, prompt, modelId, thinkingLevel, fileRefs, extra, signal);
-    signal?.throwIfAborted();
-    url = getUrl(cfg);
-    headers = await buildHeaders(cfg, modelHeader);
+    let prevLength = 0, started = false, actualModel = "";
+    const images = new Map();
+    const conversation = {};
+    for await (const frame of generationFrames(cfg, { prompt, modelId, thinkingLevel, extra, fileRefs, modelHeader }, signal)) {
+      Object.assign(conversation, frame.conversation);
+      collectGeneratedImages(images, frame.images);
+      if (frame.actualModel && frame.actualModel !== actualModel) {
+        actualModel = frame.actualModel;
+        if (onRoute) onRoute(routeMetadata(modelId, actualModel));
+      }
+      for (const text of frame.texts) {
+        if (text.length <= prevLength) continue;
+        let delta = stripArtifacts(text.slice(prevLength));
+        prevLength = text.length;
+        if (!started) delta = delta.replace(/^\s+/, "");
+        if (delta) {
+          started = true;
+          yielded = true;
+          yield delta;
+        }
+      }
+    }
+    if (images.size) {
+      // Image-only turns are successful and must not retry as a guest.
+      yielded = true;
+      if (onImages) await onImages(finishGeneratedImages(images, conversation));
+    }
+    if (!yielded) throw emptyUpstream();
   } catch (e) {
-    if (signal?.aborted || e.code === "resource_limit") throw e;
-    if (cfg.cookie) {
-      const reason = String((e && e.message) || e || "authenticated stream setup failed");
-      log(cfg, `authenticated stream setup failed; falling back to guest: ${reason}`);
-      yield* generateStream(switchToGuest({ ...cfg }, reason), prompt, modelId, thinkingLevel, extra, fileRefs, onRoute, modelHeader, signal, onImages);
-      return;
-    }
-    throw e;
-  }
-  let lastErr;
-  let yielded = false;
-  // processSession first; it falls back to StreamGenerate only before any
-  // text was sent, so the client never sees a duplicate answer.
-  let viaSession = processSessionEligible(cfg, fileRefs, extra);
-  let sessionRetried = false;
-
-  for (let attempt = 0; attempt < cfg.retry_attempts; attempt++) {
-    try {
-      const resp = viaSession ? { ok: true, status: 200 } : await httpFetch(url, {
-        method: "POST",
-        headers,
-        body,
-        timeoutMs: cfg.request_timeout_sec * 1000,
-        socket: cfg.upstream_socket,
-        signal,
-      });
-      let prevLength = 0, started = false, actualModel = "";
-      const images = new Map();
-      const conversation = {};
-      const frames = viaSession
-        ? processSessionFrames(cfg, prompt, modelId, thinkingLevel, extra, modelHeader, signal)
-        : readGeminiFrames(resp, undefined, signal);
-      for await (const frame of frames) {
-        Object.assign(conversation, frame.conversation);
-        collectGeneratedImages(images, frame.images);
-        if (frame.actualModel && frame.actualModel !== actualModel) {
-          actualModel = frame.actualModel;
-          if (onRoute) onRoute(routeMetadata(modelId, actualModel));
-        }
-        for (const text of frame.texts) {
-          if (text.length <= prevLength) continue;
-          let delta = stripArtifacts(text.slice(prevLength));
-          prevLength = text.length;
-          if (!started) delta = delta.replace(/^\s+/, "");
-          if (delta) {
-            started = true;
-            yielded = true;
-            yield delta;
-          }
-        }
-      }
-      if (!yielded) log(cfg, `stream upstream produced no text (status=${resp.status})`);
-      if (images.size && resp.ok) {
-        // Image-only turns are successful and must not retry as a guest.
-        yielded = true;
-        if (onImages) await onImages(finishGeneratedImages(images, conversation));
-      }
-      if (!yielded && (cfg.cookie || viaSession)) throw new Error(`${viaSession ? "processSession" : "authenticated stream"} returned ${resp.status} without usable content`);
-      return;
-    } catch (e) {
-    if (signal?.aborted || e.code === "resource_limit" || e.code === "region_unavailable") throw e;
-      if (viaSession && !yielded) {
-        // One more processSession turn after a canned failure or a server close, else StreamGenerate.
-        viaSession = e.code === "session_retryable" && !sessionRetried;
-        sessionRetried = true;
-        if (!viaSession && !cfg.stream_generate_fallback) {
-          // A 502 lets the ingress retry in a runner at the next location.
-          log(cfg, `processSession failed; StreamGenerate fallback is off: ${e}`);
-          throw e;
-        }
-        log(cfg, `processSession failed; ${viaSession ? "retrying it" : "using StreamGenerate"}: ${e}`);
-        attempt--;
-        continue;
-      }
-      lastErr = e;
-      if (!yielded && attempt < cfg.retry_attempts - 1) {
-        log(cfg, `Stream retry ${attempt + 1}/${cfg.retry_attempts}: ${e}`);
-        await sleep(cfg.retry_delay_sec * 1000);
-        continue;
-      }
-      if (!yielded && cfg.cookie) {
-        const reason = String((e && e.message) || e || "authenticated stream failed");
-        log(cfg, `authenticated stream failed; falling back to guest: ${reason}`);
-        yield* generateStream(switchToGuest({ ...cfg }, reason), prompt, modelId, thinkingLevel, extra, fileRefs, onRoute, modelHeader, signal, onImages);
-        return;
-      }
-      throw e;
-    }
-  }
-  if (lastErr) {
-    if (cfg.cookie) {
-      const reason = String((lastErr && lastErr.message) || lastErr || "authenticated stream failed");
+    if (yielded || finalFailure(e, signal)) throw e;
+    if (cfg.cookie && !e.no_guest_fallback) {
+      const reason = String(e?.message || e);
       log(cfg, `authenticated stream failed; falling back to guest: ${reason}`);
       yield* generateStream(switchToGuest({ ...cfg }, reason), prompt, modelId, thinkingLevel, extra, fileRefs, onRoute, modelHeader, signal, onImages);
       return;
     }
-    throw lastErr;
+    // The API handlers report an empty stream themselves.
+    if (e.code !== "empty_upstream") throw e;
   }
 }
 
@@ -5924,6 +5982,31 @@ function isGenerationRequest(method, path) {
 
 let _runnerColoLogged = false;
 
+// Set by the ingress while another GENERATION_LOCATION is left to try.
+const FAILOVER_HEADER = "x-runner-failover";
+
+// A stream that fails before its first token has already chosen status 200.
+// Turn it back into a 502 so the ingress can move it to the next location.
+async function failedStreamAs502(response) {
+  if (!response.body || !/event-stream/.test(response.headers.get("content-type") || "")) return response;
+  const reader = response.body.getReader();
+  const first = await reader.read();
+  const event = first.done ? "" : new TextDecoder().decode(first.value);
+  const failure = event.startsWith('data: {"error"') ? parseJson(event.slice(6)) : null;
+  if (failure) {
+    void reader.cancel().catch(() => {});
+    return jsonResponse(failure, 502);
+  }
+  return new Response(new ReadableStream({
+    start(controller) { if (first.done) controller.close(); else controller.enqueue(first.value); },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close(); else controller.enqueue(value);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  }), response);
+}
+
 export class GenerationRunner {
   constructor(state, env) { this.state = state; this.env = env; }
 
@@ -5941,7 +6024,8 @@ export class GenerationRunner {
         .catch(() => {}));
     }
     // The internal argument cannot be set by an HTTP header or request body.
-    return handleWorkerFetch(request, this.env, this.state, true);
+    const response = await handleWorkerFetch(request, this.env, this.state, true);
+    return request.headers.has(FAILOVER_HEADER) ? failedStreamAs502(response) : response;
   }
 }
 
@@ -5968,14 +6052,16 @@ async function handleWorkerFetch(request, env, ctx, inGenerationRunner = false) 
         // turn ("" = nearest), e.g. ",wnam". Google refuses some runner egress
         // IPs (BardErrorInfo 1060, closed sessions; Cloudflare SJC failed while
         // DFW worked for the same Tokyo caller), so a 502 moves to a new runner
-        // at the next hint. A 200 stream is never retried once it started.
+        // at the next hint. A stream is only retried before its first token.
         const hints = imageProxy ? [""] : edgeCfg.generation_location.split(",").map((hint) => hint.trim());
         const body = hints.length > 1 ? await request.arrayBuffer() : null;
         for (let i = 0; ; i++) {
           const stub = namespace.get(namespace.newUniqueId(), hints[i] ? { locationHint: hints[i] } : undefined);
           // Pass both streams through without JSON parsing, copying or pumping
           // SSE in this invocation.
-          const response = await stub.fetch(body ? new Request(request, { body }) : request, { signal: request.signal });
+          const attempt = body ? new Request(request, { body }) : request;
+          if (body && i < hints.length - 1) attempt.headers.set(FAILOVER_HEADER, "1");
+          const response = await stub.fetch(attempt, { signal: request.signal });
           if (response.status !== 502 || i === hints.length - 1) return response;
           log(edgeCfg, `generation runner (${hints[i] || "nearest"}) returned 502; retrying at ${hints[i + 1] || "nearest"}`);
           try { await response.body?.cancel(); } catch (_) {}
@@ -6136,7 +6222,11 @@ export default {
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil((async () => {
       const cfg = await getRequestConfig(env);
-      if (!cfg.cookie || !cookieStoreStub(env)) return;
+      if (!cookieStoreStub(env)) return;
+      if (!cfg.cookie) {
+        await cookieStoreStub(env).fetch("https://cookie-store.internal/guest/warm", { method: "POST" });
+        return;
+      }
       const response = await handleCookieRefresh(cfg, env, false);
       const result = await response.json();
       log(cfg, `automatic Cookie refresh: ${result.status || result.error?.message || response.status}`);
@@ -6144,7 +6234,7 @@ export default {
       const refreshedCfg = await getRequestConfig(env);
       const activity = await runScheduledActivity(refreshedCfg, env);
       log(refreshedCfg, `automatic activity heartbeat: ${activity.status}`);
-    })().catch((e) => log(getConfig(env), `automatic Cookie refresh failed: ${e}`)));
+    })().catch((e) => log(getConfig(env), `scheduled maintenance failed: ${e}`)));
   },
 };
 
